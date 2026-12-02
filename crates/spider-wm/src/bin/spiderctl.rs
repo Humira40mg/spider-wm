@@ -16,6 +16,7 @@ fn usage() {
            spiderctl popup-json '<json>'  show a popup described in JSON\n  \
            spiderctl ask '<json>'         ask a question, print the clicked button\n  \
            spiderctl set_var <name> [text]  text shown by `var` widgets (empty: clear)\n  \
+           spiderctl set_var_for <seconds> <name> <text>  same, removed after a delay\n  \
            spiderctl commands             list every command\n  \
            spiderctl layouts              list layouts\n  \
            spiderctl default-config       print the default config\n\n\

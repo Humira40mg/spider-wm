@@ -185,7 +185,7 @@ claude mcp add spider -- spider-mcp
 | `run_command` | any Spider command: `focus_window <id>`, `to_group 3`, `set_layout max`… |
 | `ask` | a question in a popup on your desktop; returns the button you click |
 | `notify` | a notification |
-| `set_status` | a text in your bar (`var` widget) saying what the agent is doing |
+| `set_status` | a text in your bar (`var` widget) saying what the agent is doing, gone after 10 s by default |
 | `screenshot` | a screen or one window, even on a hidden group (with picom and `keep_rendered`) |
 | `wait_for_window` | waits for a window to appear, e.g. after `spawn` |
 
@@ -204,7 +204,8 @@ allow_ask = true
 
 ```bash
 [ "$(spiderctl ask '{"question":"Deploy to prod?","buttons":["Yes","No"]}')" = Yes ] && ./deploy.sh
-spiderctl set_var status "backup 42%"
+spiderctl set_var status "backup 42%"           # until changed
+spiderctl set_var_for 10 status "backup done"  # gone after 10 s
 ```
 
 ## Architecture

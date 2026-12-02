@@ -146,6 +146,8 @@ pub struct Wm {
     bars_dirty: bool,
     /// Texts set over IPC (`set_var`), shown by `var` widgets.
     vars: std::collections::BTreeMap<String, String>,
+    /// When temporary vars (`set_var_for`) disappear.
+    var_expiry: HashMap<String, Instant>,
     /// `ask` requests waiting for a click: popup name → (client, labels).
     pending_asks: HashMap<String, (std::os::unix::net::UnixStream, Vec<String>)>,
     ask_seq: u64,
@@ -213,6 +215,7 @@ impl Wm {
             last_enter: (-1, -1),
             bars_dirty: true,
             vars: Default::default(),
+            var_expiry: HashMap::new(),
             pending_asks: HashMap::new(),
             ask_seq: 0,
             running: true,
@@ -531,6 +534,9 @@ impl Wm {
             if let Some(d) = self.popups.next_deadline() {
                 timeout = timeout.min(d.saturating_duration_since(Instant::now()));
             }
+            if let Some(d) = self.var_expiry.values().min() {
+                timeout = timeout.min(d.saturating_duration_since(Instant::now()));
+            }
             let mut fds = vec![libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 }];
             if let Some(ipc) = &self.ipc {
                 fds.push(libc::pollfd { fd: ipc.fd(), events: libc::POLLIN, revents: 0 });
@@ -549,6 +555,7 @@ impl Wm {
             for ev in self.popups.tick(&self.conn) {
                 self.popup_event(ev)?;
             }
+            self.expire_vars();
             if Instant::now() >= next_bar_poll || self.bars_dirty {
                 self.draw_bars()?;
                 self.place_tray()?;
@@ -2346,6 +2353,40 @@ impl Wm {
         self.show_popup(p).map_err(|e| e.to_string())
     }
 
+    /// `<name> [text]`: sets (or clears, without text) a var shown by `var`
+    /// widgets, for `ttl` or until changed.
+    fn set_var(&mut self, arg: &str, ttl: Option<Duration>) -> String {
+        let (name, text) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
+        if name.is_empty() {
+            return "error: set_var <name> [text]".into();
+        }
+        if text.is_empty() {
+            self.vars.remove(name);
+            self.var_expiry.remove(name);
+        } else {
+            self.vars.insert(name.to_string(), text.to_string());
+            match ttl {
+                Some(d) => self.var_expiry.insert(name.to_string(), Instant::now() + d),
+                None => self.var_expiry.remove(name),
+            };
+        }
+        self.bars_dirty = true;
+        "ok".into()
+    }
+
+    fn expire_vars(&mut self) {
+        if self.var_expiry.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let gone: Vec<String> = self.var_expiry.iter().filter(|(_, t)| **t <= now).map(|(n, _)| n.clone()).collect();
+        for n in gone {
+            self.var_expiry.remove(&n);
+            self.vars.remove(&n);
+            self.bars_dirty = true;
+        }
+    }
+
     fn ipc_request(&mut self, req: &str) -> String {
         let req = req.trim();
         let (verb, arg) = req.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((req, ""));
@@ -2380,19 +2421,11 @@ impl Wm {
                     .collect();
                 serde_json::to_string_pretty(&v).unwrap_or_default()
             }
-            "set_var" => {
-                let (name, text) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
-                if name.is_empty() {
-                    return "error: set_var <name> [text]".into();
-                }
-                if text.is_empty() {
-                    self.vars.remove(name);
-                } else {
-                    self.vars.insert(name.to_string(), text.to_string());
-                }
-                self.bars_dirty = true;
-                "ok".into()
-            }
+            "set_var" => self.set_var(arg, None),
+            "set_var_for" => match arg.split_once(' ').map(|(s, rest)| (s.parse::<f64>(), rest.trim())) {
+                Some((Ok(secs), rest)) if secs > 0.0 && secs.is_finite() => self.set_var(rest, Some(Duration::from_secs_f64(secs.min(86400.0)))),
+                _ => "error: set_var_for <seconds> <name> [text]".into(),
+            },
             "mcp-policy" => serde_json::to_string(&self.cfg.mcp).unwrap_or_default(),
             "keys" => {
                 let mut v: Vec<String> = self.cfg.keys.iter().map(|k| format!("{:<28} {}", k.keys, k.command)).collect();

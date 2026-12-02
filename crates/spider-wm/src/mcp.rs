@@ -21,6 +21,8 @@ const SERVER_NAME: &str = "spider-wm";
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 /// Longest edge of returned screenshots (larger images are downscaled).
 const DEFAULT_MAX_SIZE: u32 = 1568;
+/// How long `set_status` texts stay in the bar by default.
+const DEFAULT_STATUS_SECONDS: f64 = 10.0;
 
 const INSTRUCTIONS: &str = "Spider is the user's tiling X11 window manager (Qtile-like). \
 Windows live in groups (workspaces); each screen shows one group. \
@@ -144,8 +146,12 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "set_status",
-            "Shows a short text in the user's bar (a `var` widget named `status`) to say what you are doing. Empty text clears it.",
-            json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}),
+            "Shows a short text in the user's bar (a `var` widget named `status`) to say what you are doing. \
+             It disappears after `duration_seconds` (default 10; 0 keeps it until replaced or cleared). Empty text clears it.",
+            json!({"type": "object", "properties": {
+                "text": {"type": "string"},
+                "duration_seconds": {"type": "number", "description": "Default 10; 0 = until replaced or cleared"}
+            }, "required": ["text"]}),
             false,
         ),
         tool(
@@ -272,7 +278,15 @@ fn call(name: &str, args: &Value) -> Result<Vec<Value>, String> {
         }
         "set_status" => {
             let t = str_arg(args, "text").unwrap_or("").replace('\n', " ");
-            ipc(&format!("set_var status {t}"), Duration::from_secs(5)).map(|_| text(if t.is_empty() { "cleared" } else { "shown" }))
+            let secs = args.get("duration_seconds").and_then(Value::as_f64).unwrap_or(DEFAULT_STATUS_SECONDS);
+            let req = if secs > 0.0 && !t.is_empty() { format!("set_var_for {secs} status {t}") } else { format!("set_var status {t}") };
+            ipc(&req, Duration::from_secs(5)).map(|_| {
+                text(match (t.is_empty(), secs > 0.0) {
+                    (true, _) => "cleared".to_string(),
+                    (false, true) => format!("shown for {secs} s"),
+                    (false, false) => "shown until replaced or cleared".to_string(),
+                })
+            })
         }
         "screenshot" => {
             let p = policy()?;
