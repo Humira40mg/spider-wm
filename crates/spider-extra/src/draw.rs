@@ -236,6 +236,11 @@ impl Canvas {
         self.pixmap.draw_pixmap(x, y, other.pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
 
+    /// Draws a pixmap at its own size at (x, y).
+    pub fn draw_pixmap(&mut self, img: &Pixmap, x: i32, y: i32) {
+        self.pixmap.draw_pixmap(x, y, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
+
     /// Draws a pixmap scaled to fit (w, h), keeping aspect ratio.
     pub fn draw_image(&mut self, img: &Pixmap, x: f32, y: f32, w: f32, h: f32) {
         let s = (w / img.width() as f32).min(h / img.height() as f32);
@@ -298,6 +303,35 @@ impl Canvas {
             Align::Right => x + w - tw,
         };
         self.draw_text(&t, tx, cy, style)
+    }
+
+    /// Copies a rectangle of `src` (same position) into this canvas.
+    pub fn copy_from(&mut self, src: &Canvas, x: u32, y: u32, w: u32, h: u32) {
+        let (dw, sw) = (self.width() as usize, src.width() as usize);
+        let x1 = (x + w).min(self.width()).min(src.width()) as usize;
+        let y1 = (y + h).min(self.height()).min(src.height()) as usize;
+        let (x, y) = (x as usize, y as usize);
+        if x >= x1 || y >= y1 {
+            return;
+        }
+        let s = src.pixmap.data();
+        let d = self.pixmap.data_mut();
+        for row in y..y1 {
+            d[(row * dw + x) * 4..(row * dw + x1) * 4].copy_from_slice(&s[(row * sw + x) * 4..(row * sw + x1) * 4]);
+        }
+    }
+
+    /// BGRX bytes of a sub-rectangle.
+    pub fn to_bgrx_region(&self, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+        let cw = self.width() as usize;
+        let data = self.pixmap.data();
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for row in y as usize..(y + h) as usize {
+            for px in data[(row * cw + x as usize) * 4..(row * cw + (x + w) as usize) * 4].chunks_exact(4) {
+                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        out
     }
 
     /// Converts to BGRX bytes (what a 24/32-bit X11 ZPixmap expects on

@@ -27,6 +27,20 @@ pub trait Layout {
     }
     fn margin(&self) -> i32;
     fn clone_box(&self) -> Box<dyn Layout>;
+
+    /// Window-aware arrangement. `wins` are the tiled windows in group order,
+    /// the result has one rect per window in the same order. Layouts that keep
+    /// per-window state (Columns) override this; others use `arrange`.
+    fn arrange_windows(&mut self, wins: &[u32], area: Rect, focus: Option<u32>) -> Arrangement {
+        let f = focus.and_then(|f| wins.iter().position(|&w| w == f)).unwrap_or(0);
+        self.arrange(wins.len(), area, f)
+    }
+
+    /// Window-aware command (see `command`). Returns true when handled.
+    fn window_command(&mut self, cmd: &str, focus: Option<u32>, wins: &[u32]) -> bool {
+        let f = focus.and_then(|f| wins.iter().position(|&w| w == f)).unwrap_or(0);
+        self.command(cmd, f, wins.len())
+    }
 }
 
 /// All layout names, for documentation and `spiderctl layouts`.
@@ -44,7 +58,7 @@ pub fn from_spec(spec: &LayoutSpec, default_margin: i32) -> Option<Box<dyn Layou
         "monadwide" | "wide" => Box::new(MasterStack::new("monadwide", true, m, ratio, spec.nmaster)),
         "max" | "monocle" => Box::new(Max { margin: m }),
         "floating" => Box::new(Floating),
-        "columns" => Box::new(Columns { margin: m, columns: spec.columns.unwrap_or(2).max(1) }),
+        "columns" => Box::new(Columns::new(m, spec.columns.unwrap_or(2))),
         "matrix" | "grid" => Box::new(Matrix { margin: m }),
         "ratiotile" => Box::new(RatioTile { margin: m, ratio: ratio.unwrap_or(1.618) }),
         "verticaltile" => Box::new(VerticalTile { margin: m, ratio: ratio.unwrap_or(0.0) }),
@@ -172,6 +186,23 @@ impl Layout for MasterStack {
             "inc_master" => self.nmaster = (self.nmaster + 1).min(n.max(1)),
             "dec_master" => self.nmaster = self.nmaster.saturating_sub(1),
             "maximize" => self.ratio = 0.9,
+            "grow_left" | "grow_right" | "grow_up" | "grow_down" => {
+                let along_split = if self.wide { matches!(cmd, "grow_up" | "grow_down") } else { matches!(cmd, "grow_left" | "grow_right") };
+                if along_split {
+                    // Moves the master/stack border; the master is left/top unless flipped.
+                    let positive = matches!(cmd, "grow_right" | "grow_down");
+                    let d = if positive != self.flip { 0.05 } else { -0.05 };
+                    self.ratio = (self.ratio + d).clamp(0.1, 0.9);
+                } else {
+                    // Taller (or wider) window; at the edge of its stack it shrinks (Qtile).
+                    let nm = self.nmaster.min(n);
+                    let (start, end) = if is_master { (0, nm) } else { (nm, n) };
+                    let toward_start = matches!(cmd, "grow_up" | "grow_left");
+                    let at_edge = if toward_start { focus == start } else { focus + 1 >= end };
+                    let w = &mut self.weights[focus];
+                    *w = if at_edge { (*w / 1.25).max(0.15) } else { (*w * 1.25).min(8.0) };
+                }
+            }
             _ => return false,
         }
         true
@@ -218,11 +249,99 @@ impl Layout for Floating {
     }
 }
 
-/// Windows distributed over N equal columns (filled round-robin).
+/// Qtile's `Columns`: windows live in columns; a new window opens a new
+/// column until `num_columns` is reached, then joins the focused column.
+/// Columns and windows are resizable, windows move between columns with
+/// `shuffle_left/right` (creating a column at the edge), and `toggle_split`
+/// stacks a column (only its focused window is visible).
 #[derive(Clone)]
 pub struct Columns {
     margin: i32,
-    columns: usize,
+    num_columns: usize,
+    cols: Vec<Col>,
+    current: usize,
+}
+
+#[derive(Clone)]
+struct Col {
+    wins: Vec<u32>,
+    heights: Vec<f32>,
+    width: f32,
+    split: bool,
+}
+
+impl Col {
+    fn new(w: u32) -> Self {
+        Col { wins: vec![w], heights: vec![1.0], width: 1.0, split: true }
+    }
+}
+
+impl Columns {
+    pub fn new(margin: i32, num_columns: usize) -> Self {
+        Columns { margin, num_columns: num_columns.max(1), cols: Vec::new(), current: 0 }
+    }
+
+    fn find(&self, w: u32) -> Option<(usize, usize)> {
+        self.cols.iter().enumerate().find_map(|(ci, c)| c.wins.iter().position(|&x| x == w).map(|wi| (ci, wi)))
+    }
+
+    /// Brings the columns in line with the current windows.
+    fn sync(&mut self, wins: &[u32], focus: Option<u32>) {
+        for c in self.cols.iter_mut() {
+            let keep: Vec<bool> = c.wins.iter().map(|w| wins.contains(w)).collect();
+            let mut i = 0;
+            c.wins.retain(|_| {
+                i += 1;
+                keep[i - 1]
+            });
+            let mut i = 0;
+            c.heights.retain(|_| {
+                i += 1;
+                keep[i - 1]
+            });
+        }
+        self.cols.retain(|c| !c.wins.is_empty());
+        if let Some((ci, _)) = focus.and_then(|f| self.find(f)) {
+            self.current = ci;
+        }
+        self.current = self.current.min(self.cols.len().saturating_sub(1));
+        for &w in wins {
+            if self.find(w).is_some() {
+                continue;
+            }
+            if self.cols.len() < self.num_columns {
+                let at = if self.cols.is_empty() { 0 } else { self.current + 1 };
+                self.cols.insert(at, Col::new(w));
+                self.current = at;
+            } else {
+                let c = &mut self.cols[self.current];
+                let at = focus.and_then(|f| c.wins.iter().position(|&x| x == f)).map(|p| p + 1).unwrap_or(c.wins.len());
+                c.wins.insert(at, w);
+                c.heights.insert(at, 1.0);
+            }
+        }
+    }
+
+    fn resize(v: &mut [f32], i: usize, toward_start: bool) {
+        // Moves the border between `i` and its neighbour; at the edge the
+        // element shrinks instead.
+        let j = if toward_start { i.checked_sub(1) } else { (i + 1 < v.len()).then_some(i + 1) };
+        let step = 0.1;
+        match j {
+            Some(j) if v[j] > step + 0.1 => {
+                v[i] += step;
+                v[j] -= step;
+            }
+            Some(_) => {}
+            None => {
+                let k = if toward_start { i + 1 } else { i.wrapping_sub(1) };
+                if let Some(n) = v.get_mut(k) {
+                    *n += step;
+                    v[i] = (v[i] - step).max(0.1);
+                }
+            }
+        }
+    }
 }
 
 impl Layout for Columns {
@@ -233,26 +352,102 @@ impl Layout for Columns {
         self.margin
     }
     fn clone_box(&self) -> Box<dyn Layout> {
-        Box::new(self.clone())
+        Box::new(Columns::new(self.margin, self.num_columns))
     }
-    fn arrange(&self, n: usize, area: Rect, _: usize) -> Arrangement {
-        if n == 0 {
+    fn arrange(&self, n: usize, area: Rect, focus: usize) -> Arrangement {
+        // Stateless use (tests, previews): simulate windows opened one by one.
+        let mut tmp = Columns::new(self.margin, self.num_columns);
+        let wins: Vec<u32> = (1..=n as u32).collect();
+        for k in 1..=wins.len() {
+            tmp.sync(&wins[..k], Some(wins[k - 1]));
+        }
+        tmp.arrange_windows(&wins, area, wins.get(focus).copied())
+    }
+
+    fn arrange_windows(&mut self, wins: &[u32], area: Rect, focus: Option<u32>) -> Arrangement {
+        self.sync(wins, focus);
+        if self.cols.is_empty() {
             return Arrangement::default();
         }
-        let cols = self.columns.min(n);
-        let per: Vec<usize> = (0..cols).map(|c| n / cols + usize::from(c < n % cols)).collect();
-        let mut rects = Vec::new();
-        for (c, (x, w)) in split(area.w, &even(cols)).into_iter().enumerate() {
-            for (y, h) in split(area.h, &even(per[c])) {
-                rects.push(gap(Rect::new(area.x + x, area.y + y, w, h), self.margin));
+        let widths: Vec<f32> = self.cols.iter().map(|c| c.width).collect();
+        let mut by_win = std::collections::HashMap::new();
+        for (c, (x, w)) in self.cols.iter().zip(split(area.w, &widths)) {
+            if c.split {
+                for (&win, (y, h)) in c.wins.iter().zip(split(area.h, &c.heights)) {
+                    by_win.insert(win, Rect::new(area.x + x, area.y + y, w, h));
+                }
+            } else {
+                for &win in &c.wins {
+                    by_win.insert(win, Rect::new(area.x + x, area.y, w, area.h));
+                }
             }
         }
-        Arrangement { rects, ..Default::default() }
+        Arrangement {
+            rects: wins.iter().map(|w| gap(by_win[w], self.margin)).collect(),
+            only_focused: self.cols.iter().any(|c| !c.split && c.wins.len() > 1),
+            floating: false,
+        }
     }
-    fn command(&mut self, cmd: &str, _: usize, _: usize) -> bool {
+
+    fn window_command(&mut self, cmd: &str, focus: Option<u32>, wins: &[u32]) -> bool {
+        self.sync(wins, focus);
+        let Some((ci, wi)) = focus.and_then(|f| self.find(f)) else {
+            return matches!(cmd, "normalize");
+        };
         match cmd {
-            "inc_columns" | "grow" | "inc_master" => self.columns += 1,
-            "dec_columns" | "shrink" | "dec_master" => self.columns = (self.columns - 1).max(1),
+            "grow_right" | "grow" => {
+                let mut w: Vec<f32> = self.cols.iter().map(|c| c.width).collect();
+                Self::resize(&mut w, ci, false);
+                self.cols.iter_mut().zip(w).for_each(|(c, w)| c.width = w);
+            }
+            "grow_left" | "shrink" => {
+                let mut w: Vec<f32> = self.cols.iter().map(|c| c.width).collect();
+                Self::resize(&mut w, ci, true);
+                self.cols.iter_mut().zip(w).for_each(|(c, w)| c.width = w);
+            }
+            "grow_down" => Self::resize(&mut self.cols[ci].heights, wi, false),
+            "grow_up" => Self::resize(&mut self.cols[ci].heights, wi, true),
+            "normalize" | "reset" => {
+                for c in self.cols.iter_mut() {
+                    c.width = 1.0;
+                    c.heights.iter_mut().for_each(|h| *h = 1.0);
+                }
+            }
+            "toggle_split" => self.cols[ci].split = !self.cols[ci].split,
+            "shuffle_up" | "shuffle_down" => {
+                let c = &mut self.cols[ci];
+                let j = if cmd == "shuffle_up" { wi.checked_sub(1) } else { (wi + 1 < c.wins.len()).then_some(wi + 1) };
+                let Some(j) = j else { return true };
+                c.wins.swap(wi, j);
+                c.heights.swap(wi, j);
+            }
+            "shuffle_left" | "shuffle_right" => {
+                let left = cmd == "shuffle_left";
+                let win = self.cols[ci].wins.remove(wi);
+                let h = self.cols[ci].heights.remove(wi);
+                let target = if left { ci.checked_sub(1) } else { (ci + 1 < self.cols.len()).then_some(ci + 1) };
+                match target {
+                    Some(t) => {
+                        self.cols[t].wins.push(win);
+                        self.cols[t].heights.push(h);
+                        self.current = t;
+                    }
+                    None if !self.cols[ci].wins.is_empty() => {
+                        // At the edge: the window gets a column of its own.
+                        let at = if left { 0 } else { self.cols.len() };
+                        self.cols.insert(at, Col::new(win));
+                        self.current = at;
+                    }
+                    None => {
+                        // Alone at the edge: nothing to do.
+                        self.cols[ci].wins.insert(wi, win);
+                        self.cols[ci].heights.insert(wi, h);
+                    }
+                }
+                self.cols.retain(|c| !c.wins.is_empty());
+            }
+            "inc_columns" => self.num_columns += 1,
+            "dec_columns" => self.num_columns = (self.num_columns - 1).max(1),
             _ => return false,
         }
         true
@@ -533,6 +728,34 @@ mod tests {
         l.command("shrink", 2, 3);
         let r = l.arrange(3, AREA, 2).rects;
         assert!(r[2].h < r[1].h);
+    }
+
+    #[test]
+    fn qtile_columns() {
+        let mut l = Columns::new(0, 2);
+        let area = AREA;
+        // 1 window: full; 2: two columns; 3: joins the focused (right) column.
+        assert_eq!(l.arrange_windows(&[1], area, Some(1)).rects, vec![area]);
+        let r = l.arrange_windows(&[1, 2], area, Some(1)).rects;
+        assert_eq!((r[0].w, r[1].x), (500, 500));
+        let r = l.arrange_windows(&[1, 2, 3], area, Some(2)).rects;
+        assert_eq!(r[1].x, r[2].x);
+        assert_eq!(r[1].h + r[2].h, 600);
+        // shuffle_right at the edge creates a third column.
+        assert!(l.window_command("shuffle_right", Some(3), &[1, 2, 3]));
+        let r = l.arrange_windows(&[1, 2, 3], area, Some(3)).rects;
+        assert!(r[2].x > r[1].x && r[0].x < r[1].x);
+        // Resizing moves the border between columns.
+        l.window_command("grow_right", Some(1), &[1, 2, 3]);
+        let r = l.arrange_windows(&[1, 2, 3], area, Some(1)).rects;
+        assert!(r[0].w > 333);
+        // toggle_split stacks the column.
+        l.window_command("normalize", Some(1), &[1, 2, 3]);
+        l.window_command("shuffle_left", Some(3), &[1, 2, 3]);
+        l.window_command("toggle_split", Some(3), &[1, 2, 3]);
+        let a = l.arrange_windows(&[1, 2, 3], area, Some(3));
+        assert!(a.only_focused);
+        assert_eq!(a.rects[1], a.rects[2]);
     }
 
     #[test]

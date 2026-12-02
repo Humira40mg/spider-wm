@@ -5,7 +5,7 @@
 //! mapping, stacking, focus, EWMH properties). Requests are only sent when a
 //! value actually changes, so `refresh` is cheap.
 
-use crate::command::Cmd;
+use crate::command::{Cmd, Dir};
 use crate::config::Config;
 use crate::ipc::Ipc;
 use crate::keys::{self, KeyMap};
@@ -13,7 +13,7 @@ use crate::layout::{self, Layout};
 use crate::xutil::{self, Atoms};
 use spider_extra::bar::{Bar, BarPosition};
 use spider_extra::popup::{Menu, Notification, Popup, PopupEvent, PopupManager, PopupPos, Urgency};
-use spider_extra::x::{put_canvas, shape_from_alpha};
+use spider_extra::x::{put_canvas, put_canvas_region, shape_from_alpha};
 use spider_extra::{GroupInfo, Rect, WidgetAction, WindowInfo, WmState};
 use std::collections::HashMap;
 use std::error::Error;
@@ -99,6 +99,8 @@ pub struct Screen {
     prev_group: usize,
     bar: Option<BarWin>,
     bar_visible: bool,
+    /// Last stacking order sent to the server (see `layout_screen`).
+    last_stack: Vec<Window>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -144,6 +146,9 @@ pub struct Wm {
     pub restart: bool,
     ipc: Option<Ipc>,
     startup_error: Option<String>,
+    tray: Option<crate::tray::Tray>,
+    /// (client list, desktop count, current desktop, names) last written.
+    ewmh_cache: Option<(Vec<Window>, u32, u32, Vec<u8>)>,
 }
 
 impl Wm {
@@ -204,6 +209,8 @@ impl Wm {
             restart: false,
             ipc: None,
             startup_error: config_error,
+            tray: None,
+            ewmh_cache: None,
         };
         wm.popups.theme = wm.cfg.theme.clone();
         wm.setup_ewmh()?;
@@ -213,6 +220,7 @@ impl Wm {
         wm.load_keymap()?;
         wm.grab_bindings()?;
         wm.create_bars()?;
+        wm.start_tray(false);
         if wm.conn.extension_information(randr::X11_EXTENSION_NAME)?.is_some() {
             let _ = wm.conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
         }
@@ -354,7 +362,7 @@ impl Wm {
                 gi = (0..self.groups.len()).find(|&g| self.groups[g].screen.is_none()).unwrap_or(0);
             }
             self.groups[gi].screen = Some(i);
-            self.screens.push(Screen { geom: r, group: gi, prev_group: gi, bar: None, bar_visible: true });
+            self.screens.push(Screen { geom: r, group: gi, prev_group: gi, bar: None, bar_visible: true, last_stack: Vec::new() });
         }
         self.current_screen = self.current_screen.min(self.screens.len() - 1);
         log!("{} screen(s): {:?}", self.screens.len(), self.screens.iter().map(|s| s.geom).collect::<Vec<_>>());
@@ -454,6 +462,10 @@ impl Wm {
     }
 
     fn destroy_bars(&mut self) -> R<()> {
+        // The tray container may live inside a bar: take it out first.
+        if let Some(t) = self.tray.as_mut() {
+            t.detach(&self.conn)?;
+        }
         for s in self.screens.iter_mut() {
             if let Some(b) = s.bar.take() {
                 self.conn.free_gc(b.gc)?;
@@ -494,7 +506,7 @@ impl Wm {
         }
         let xfd = self.conn.stream().as_raw_fd();
         let tick = Duration::from_millis(500);
-        let mut last_tick = Instant::now() - tick;
+        let mut next_bar_poll = Instant::now();
         install_signal_handlers();
         while self.running {
             if TERMINATE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -502,7 +514,10 @@ impl Wm {
                 break;
             }
             self.conn.flush()?;
-            let mut timeout = tick.saturating_sub(last_tick.elapsed());
+            let mut timeout = next_bar_poll.saturating_duration_since(Instant::now());
+            if self.bars_dirty {
+                timeout = Duration::ZERO;
+            }
             if let Some(d) = self.popups.next_deadline() {
                 timeout = timeout.min(d.saturating_duration_since(Instant::now()));
             }
@@ -524,11 +539,12 @@ impl Wm {
             for ev in self.popups.tick(&self.conn) {
                 self.popup_event(ev)?;
             }
-            if last_tick.elapsed() >= tick {
-                last_tick = Instant::now();
-                self.draw_bars(false)?;
-            } else if self.bars_dirty {
-                self.draw_bars(true)?;
+            if Instant::now() >= next_bar_poll || self.bars_dirty {
+                self.draw_bars()?;
+                self.place_tray()?;
+                // Polled twice per second, or sooner for animated widgets.
+                let soonest = self.screens.iter().filter_map(|s| s.bar.as_ref()?.bar.next_poll()).min();
+                next_bar_poll = Instant::now() + soonest.map_or(tick, |d| d.min(tick));
             }
         }
         self.shutdown()?;
@@ -550,7 +566,54 @@ impl Wm {
         Ok(())
     }
 
+    /// Takes the tray selection when a bar has a `systray` widget (or when
+    /// forced by the configuration / `toggle_systray`).
+    fn start_tray(&mut self, on_demand: bool) {
+        if self.tray.is_some() {
+            return;
+        }
+        let wanted = self
+            .cfg
+            .systray
+            .enabled
+            .unwrap_or_else(|| on_demand || self.screens.iter().any(|s| s.bar.as_ref().is_some_and(|b| b.bar.has_widget("systray"))));
+        if !wanted {
+            return;
+        }
+        let bg = self.cfg.systray.background.unwrap_or(self.cfg.theme.bg);
+        let screen = self.conn.setup().roots.iter().position(|r| r.root == self.root).unwrap_or(0);
+        self.tray = crate::tray::Tray::new(&self.conn, screen, self.cfg.systray.clone(), bg);
+        self.bars_dirty = true;
+    }
+
+    /// Puts the tray container over the `systray` widget of the first bar
+    /// that has one.
+    fn place_tray(&mut self) -> R<()> {
+        let Some(t) = self.tray.as_mut() else { return Ok(()) };
+        if t.place == crate::tray::Place::Popup {
+            return Ok(());
+        }
+        let target = self.screens.iter().filter(|s| s.bar_visible).find_map(|s| {
+            let b = s.bar.as_ref()?;
+            let (x, _) = b.bar.span_of("systray")?;
+            Some((b.win, x as i32, b.rect.h, b.bar.style.background.unwrap_or(b.bar.theme.bg)))
+        });
+        match target {
+            Some((win, x, h, bg)) => t.place_in_bar(&self.conn, win, x, 0, h, bg)?,
+            None => t.detach(&self.conn)?,
+        }
+        Ok(())
+    }
+
     fn handle_event(&mut self, ev: Event) -> R<()> {
+        if let Some(t) = self.tray.as_mut() {
+            if let Some(changed) = t.handle(&self.conn, &ev) {
+                if changed {
+                    self.bars_dirty = true;
+                }
+                return Ok(());
+            }
+        }
         if let Some(evs) = self.popups.handle_event(&self.conn, &ev) {
             for e in evs {
                 self.popup_event(e)?;
@@ -850,7 +913,6 @@ impl Wm {
         for si in 0..self.screens.len() {
             self.layout_screen(si)?;
         }
-        self.popups.raise_all(&self.conn)?;
         self.sync_focus()?;
         self.update_ewmh()?;
         self.bars_dirty = true;
@@ -896,11 +958,11 @@ impl Wm {
         let wins = self.groups[gi].windows.clone();
         let focus = self.groups[gi].focus;
         let tiled: Vec<Window> = wins.iter().copied().filter(|w| self.clients.get(w).is_some_and(|c| c.is_tiled())).collect();
-        let fidx = focus.and_then(|f| tiled.iter().position(|&w| w == f)).unwrap_or(0);
-        let g = &self.groups[gi];
-        let lay = &g.layouts[g.layout];
+        let g = &mut self.groups[gi];
+        let li = g.layout;
+        let lay = &mut g.layouts[li];
         let smart = self.cfg.general.smart_gaps && tiled.len() == 1;
-        let arr = lay.arrange(tiled.len(), if smart { area.shrink(-lay.margin()) } else { area }, fidx);
+        let arr = lay.arrange_windows(&tiled, if smart { area.shrink(-lay.margin()) } else { area }, focus);
         for (i, &w) in tiled.iter().enumerate() {
             if arr.floating {
                 let fg = self.clients[&w].float_geom;
@@ -927,34 +989,37 @@ impl Wm {
             };
             self.configure(w, geom, b)?;
         }
-        // Stacking: tiled (focused on top for Max) < floating < maximized < fullscreen.
+        // Map first: a newly mapped window lands on top of the stack.
+        let mut mapped_any = false;
+        for &w in &wins {
+            if !self.clients[&w].minimized {
+                mapped_any |= self.show(w)?;
+            }
+        }
+        // Stacking: tiled (focused on top for Max) < floating < maximized <
+        // bar < fullscreen. Only sent to the server when the order changes.
+        let mut stack: Vec<Window> = Vec::new();
         if arr.only_focused {
             if let Some(f) = focus.filter(|f| tiled.contains(f)) {
-                self.raise(f)?;
+                stack.push(f);
             }
         }
         let order: Vec<Window> = self.float_stack.iter().copied().filter(|w| wins.contains(w)).collect();
-        for pass in 0..3 {
-            for &w in &order {
-                let c = &self.clients[&w];
-                if c.minimized {
-                    continue;
-                }
-                let lvl = if c.fullscreen { 2 } else if c.maximized { 1 } else if !c.is_tiled() || arr.floating { 0 } else { 9 };
-                if lvl == pass {
-                    self.raise(w)?;
-                }
-            }
+        let level = |c: &Client| if c.fullscreen { 3 } else if c.maximized { 1 } else if !c.is_tiled() || arr.floating { 0 } else { 9 };
+        for pass in [0, 1] {
+            stack.extend(order.iter().filter(|w| !self.clients[*w].minimized && level(&self.clients[*w]) == pass));
         }
         // The bar stays above floating windows, but below fullscreen ones.
-        let has_fullscreen = wins.iter().any(|w| self.clients[w].fullscreen && !self.clients[w].minimized);
-        if let (Some(b), false) = (&self.screens[si].bar, has_fullscreen) {
-            self.conn.configure_window(b.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+        if let Some(b) = &self.screens[si].bar {
+            stack.push(b.win);
         }
-        for &w in &wins {
-            if !self.clients[&w].minimized {
-                self.show(w)?;
+        stack.extend(order.iter().filter(|w| !self.clients[*w].minimized && level(&self.clients[*w]) == 3));
+        if mapped_any || stack != self.screens[si].last_stack {
+            for &w in &stack {
+                self.raise(w)?;
             }
+            self.popups.raise_all(&self.conn)?;
+            self.screens[si].last_stack = stack;
         }
         Ok(())
     }
@@ -977,14 +1042,16 @@ impl Wm {
         Ok(())
     }
 
-    fn show(&mut self, w: Window) -> R<()> {
+    /// Maps a client; returns true when it was not mapped yet.
+    fn show(&mut self, w: Window) -> R<bool> {
         let c = self.clients.get_mut(&w).unwrap();
         if !c.mapped {
             c.mapped = true;
             self.conn.map_window(w)?;
             self.conn.change_property32(PropMode::REPLACE, w, self.atoms.WM_STATE, self.atoms.WM_STATE, &[1, 0])?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn hide(&mut self, w: Window) -> R<()> {
@@ -1080,16 +1147,29 @@ impl Wm {
         Ok(())
     }
 
-    fn update_ewmh(&self) -> R<()> {
+    /// Root properties for pagers and bars. Each write wakes every client
+    /// watching the root window, so only changed values are sent.
+    fn update_ewmh(&mut self) -> R<()> {
         let a = &self.atoms;
         let mut list: Vec<Window> = self.clients.keys().copied().collect();
         list.sort();
-        self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_CLIENT_LIST, AtomEnum::WINDOW, &list)?;
-        self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_NUMBER_OF_DESKTOPS, AtomEnum::CARDINAL, &[self.groups.len() as u32])?;
         let cur = self.screens[self.current_screen].group as u32;
-        self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL, &[cur])?;
+        let n = self.groups.len() as u32;
         let names: Vec<u8> = self.groups.iter().flat_map(|g| g.name.bytes().chain(std::iter::once(0))).collect();
-        self.conn.change_property8(PropMode::REPLACE, self.root, a._NET_DESKTOP_NAMES, a.UTF8_STRING, &names)?;
+        let old = self.ewmh_cache.take().unwrap_or_default();
+        if old.0 != list {
+            self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_CLIENT_LIST, AtomEnum::WINDOW, &list)?;
+        }
+        if old.1 != n || old.3.is_empty() {
+            self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_NUMBER_OF_DESKTOPS, AtomEnum::CARDINAL, &[n])?;
+        }
+        if old.2 != cur || old.3.is_empty() {
+            self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL, &[cur])?;
+        }
+        if old.3 != names {
+            self.conn.change_property8(PropMode::REPLACE, self.root, a._NET_DESKTOP_NAMES, a.UTF8_STRING, &names)?;
+        }
+        self.ewmh_cache = Some((list, n, cur, names));
         Ok(())
     }
 
@@ -1144,12 +1224,16 @@ impl Wm {
                 })
                 .collect(),
             chord: self.mode.clone(),
+            tray_icons: self.tray.as_ref().map_or(0, |t| t.icons.len()),
+            tray_icon_size: self.cfg.systray.icon_size,
+            tray_padding: self.cfg.systray.padding,
         }
     }
 
-    fn draw_bars(&mut self, force: bool) -> R<()> {
-        let dirty = force || self.bars_dirty;
-        self.bars_dirty = false;
+    /// Polls the widgets and uploads only what changed: a clock tick or a
+    /// GIF frame redraws and sends a single widget, not the whole bar.
+    fn draw_bars(&mut self) -> R<()> {
+        let state_changed = std::mem::take(&mut self.bars_dirty);
         for si in 0..self.screens.len() {
             if self.screens[si].bar.is_none() || !self.screens[si].bar_visible {
                 continue;
@@ -1157,15 +1241,30 @@ impl Wm {
             let state = self.wm_state(si);
             let b = self.screens[si].bar.as_mut().unwrap();
             let changed = b.bar.poll(&state);
-            if changed || dirty {
-                b.bar.render(b.rect.w, &state);
-                if !b.shaped {
-                    b.shaped = true;
-                    if b.bar.style.radius > 0.0 {
-                        shape_from_alpha(&self.conn, b.win, b.bar.canvas())?;
+            if !changed && !state_changed && b.shaped {
+                continue;
+            }
+            if state_changed {
+                b.bar.mark_all_changed();
+            }
+            let damage = if b.shaped { b.bar.render_damage(b.rect.w, &state) } else { None };
+            match damage {
+                Some(spans) => {
+                    let (win, gc, h) = (b.win, b.gc, b.rect.h);
+                    for (x, w) in spans {
+                        put_canvas_region(&self.conn, win, gc, self.depth, b.bar.canvas(), (x, 0, w, h), 0, 0)?;
                     }
                 }
-                self.blit_bar(si)?;
+                None => {
+                    if !b.shaped {
+                        b.bar.render(b.rect.w, &state);
+                        b.shaped = true;
+                        if b.bar.style.radius > 0.0 {
+                            shape_from_alpha(&self.conn, b.win, b.bar.canvas())?;
+                        }
+                    }
+                    self.blit_bar(si)?;
+                }
             }
         }
         Ok(())
@@ -1387,16 +1486,23 @@ impl Wm {
     fn on_key(&mut self, e: KeyPressEvent) -> R<()> {
         let sym = self.keymap.keysym(e.detail);
         let mods = u16::from(e.state) & keys::RELEVANT;
+        // Try the unshifted keysym first, then the shifted one: on AZERTY the
+        // "1" key produces "&", and `mod+1` still works.
+        let shifted = self.keymap.level(e.detail, 1);
+        let candidates = [sym, shifted];
+        let find = |binds: &HashMap<(u16, u32), Cmd>| {
+            candidates.iter().filter(|&&s| s != 0).find_map(|s| binds.get(&(mods, *s)).cloned())
+        };
         if self.mode.is_some() {
             if sym == 0xff1b {
                 return self.exit_mode();
             }
-            if let Some(cmd) = self.mode_binds.get(&(mods, sym)).cloned() {
+            if let Some(cmd) = find(&self.mode_binds) {
                 self.execute(cmd)?;
             }
             return Ok(());
         }
-        if let Some(cmd) = self.keybinds.get(&(mods, sym)).cloned() {
+        if let Some(cmd) = find(&self.keybinds) {
             debug!("key {:#x}+{:#x} -> {cmd:?}", mods, sym);
             self.execute(cmd)?;
         }
@@ -1576,11 +1682,39 @@ impl Wm {
         g.windows.swap(i, j);
     }
 
-    fn layout_focus_info(&self) -> (usize, usize) {
+    /// Tiled windows of the current group, in layout order.
+    fn tiled_windows(&self) -> Vec<Window> {
         let g = &self.groups[self.cur_group()];
-        let tiled: Vec<Window> = g.windows.iter().copied().filter(|w| self.clients[w].is_tiled()).collect();
-        let idx = g.focus.and_then(|f| tiled.iter().position(|&w| w == f)).unwrap_or(0);
-        (idx, tiled.len())
+        g.windows.iter().copied().filter(|w| self.clients[w].is_tiled()).collect()
+    }
+
+    /// Nearest visible window from the focused one in direction `d`, by
+    /// geometry (works with every layout and with floating windows).
+    fn neighbor(&self, d: Dir, only_tiled: bool) -> Option<Window> {
+        let f = self.focused()?;
+        let center = |w: &Window| {
+            let c = self.clients.get(w)?;
+            let (r, b) = c.geom?;
+            Some(((r.x + r.w as i32 / 2 + b as i32) as f32, (r.y + r.h as i32 / 2 + b as i32) as f32))
+        };
+        let (fx, fy) = center(&f)?;
+        let g = &self.groups[self.cur_group()];
+        g.windows
+            .iter()
+            .filter(|&&w| w != f)
+            .filter(|w| self.clients.get(w).is_some_and(|c| !c.minimized && (!only_tiled || c.is_tiled())))
+            .filter_map(|w| {
+                let (x, y) = center(w)?;
+                let (along, across) = match d {
+                    Dir::Left => (fx - x, (y - fy).abs()),
+                    Dir::Right => (x - fx, (y - fy).abs()),
+                    Dir::Up => (fy - y, (x - fx).abs()),
+                    Dir::Down => (y - fy, (x - fx).abs()),
+                };
+                (along > 1.0).then_some((along + 2.0 * across, *w))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, w)| w)
     }
 
     fn enter_mode(&mut self, name: &str) -> R<()> {
@@ -1670,7 +1804,9 @@ impl Wm {
     fn popup_event(&mut self, ev: PopupEvent) -> R<()> {
         debug!("popup event {ev:?}");
         match ev {
-            PopupEvent::Clicked { command: Some(c), .. } | PopupEvent::Slider { command: Some(c), .. } => self.run_str(&c),
+            PopupEvent::Clicked { command: Some(c), .. }
+            | PopupEvent::Slider { command: Some(c), .. }
+            | PopupEvent::Command { command: c, .. } => self.run_str(&c),
             _ => {}
         }
         Ok(())
@@ -1711,6 +1847,31 @@ impl Wm {
                 }
             }
             Cmd::FocusWindow(w) => self.activate(w)?,
+            Cmd::FocusDir(d) => {
+                if let Some(w) = self.neighbor(d, false) {
+                    self.activate(w)?;
+                    if self.cfg.general.cursor_warp {
+                        self.warp_to(w)?;
+                    }
+                }
+            }
+            Cmd::ShuffleDir(d) => {
+                let Some(f) = focused else { return Ok(()) };
+                let tiled = self.tiled_windows();
+                let gi = self.cur_group();
+                let li = self.groups[gi].layout;
+                let cmd = format!("shuffle_{}", d.name());
+                if !self.groups[gi].layouts[li].window_command(&cmd, Some(f), &tiled) {
+                    // Generic: swap places with the neighbour in that direction.
+                    let Some(n) = self.neighbor(d, true) else { return Ok(()) };
+                    let g = &mut self.groups[gi];
+                    let (Some(i), Some(j)) = (g.windows.iter().position(|&w| w == f), g.windows.iter().position(|&w| w == n)) else {
+                        return Ok(());
+                    };
+                    g.windows.swap(i, j);
+                }
+                self.refresh()?;
+            }
             Cmd::FocusUrgent => {
                 if let Some(w) = self.clients.values().find(|c| c.urgent).map(|c| c.win) {
                     self.activate(w)?;
@@ -1757,11 +1918,11 @@ impl Wm {
                 self.refresh()?;
             }
             Cmd::Layout(c) => {
-                let (idx, n) = self.layout_focus_info();
+                let tiled = self.tiled_windows();
                 let gi = self.cur_group();
                 let g = &mut self.groups[gi];
                 let li = g.layout;
-                if g.layouts[li].command(&c, idx, n) {
+                if g.layouts[li].window_command(&c, focused, &tiled) {
                     self.refresh()?;
                 } else if let (Some(w), "grow" | "shrink") = (focused, c.as_str()) {
                     // Floating windows: grow/shrink by 40px.
@@ -1962,6 +2123,19 @@ impl Wm {
                 }
                 self.refresh()?;
             }
+            Cmd::ToggleSystray => {
+                self.start_tray(true);
+                let area = self.usable_area(self.current_screen);
+                match self.tray.as_mut() {
+                    Some(t) => {
+                        t.toggle_popup(&self.conn, area)?;
+                        if t.place != crate::tray::Place::Popup {
+                            self.place_tray()?;
+                        }
+                    }
+                    None => self.notify("Spider", "Another system tray is already running", Urgency::Normal)?,
+                }
+            }
             Cmd::Notify(t, b) => self.notify(&t, &b, Urgency::Normal)?,
             Cmd::Popup(text) => {
                 let p = Popup::new("message").theme(self.cfg.theme.clone()).width(360).pos(PopupPos::Center).text(&text).timeout(Duration::from_secs(5));
@@ -2018,6 +2192,10 @@ impl Wm {
         }
         self.destroy_bars()?;
         self.create_bars()?;
+        if let Some(t) = self.tray.as_mut() {
+            t.cfg = self.cfg.systray.clone();
+        }
+        self.start_tray(false);
         self.x_focus = None;
         self.refresh()?;
         self.notify("Spider", "Configuration reloaded", Urgency::Low)?;

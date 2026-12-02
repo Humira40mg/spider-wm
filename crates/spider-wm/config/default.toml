@@ -21,6 +21,7 @@ cursor_warp = false
 bring_front_click = true
 auto_fullscreen = true
 group_keys = true               # mod+N / mod+shift+N for every group
+                                # (also works on AZERTY: the "1" key gives "&")
 wmname = "Spider"
 
 [theme]
@@ -35,6 +36,10 @@ padding = 6.0
 
 # ---------------------------------------------------------------- layouts
 [[layouts]]
+name = "columns"          # Qtile's Columns: shuffle_left/right, grow_*, toggle_split
+columns = 2
+
+[[layouts]]
 name = "monadtall"
 ratio = 0.55
 
@@ -44,9 +49,6 @@ name = "max"
 [[layouts]]
 name = "bsp"
 
-[[layouts]]
-name = "columns"
-columns = 2
 
 [[layouts]]
 name = "matrix"
@@ -91,36 +93,91 @@ name = "9"
 matches = [{ class = "discord" }, { class = "Spotify" }]
 
 # ------------------------------------------------------------------- keys
-# Focus / move windows
+# Focus / move / resize — same scheme as Qtile's default config.
+# h/j/k/l or the arrows: focus; + shift: move; + control: resize.
+[[keys]]
+keys = "mod+h"
+command = "left"
+[[keys]]
+keys = "mod+shift+h"
+command = "shuffle_left"
+[[keys]]
+keys = "mod+control+h"
+command = "grow_left"
+[[keys]]
+keys = "mod+l"
+command = "right"
+[[keys]]
+keys = "mod+shift+l"
+command = "shuffle_right"
+[[keys]]
+keys = "mod+control+l"
+command = "grow_right"
 [[keys]]
 keys = "mod+j"
-command = "focus_next"
-[[keys]]
-keys = "mod+k"
-command = "focus_prev"
+command = "down"
 [[keys]]
 keys = "mod+shift+j"
-command = "shuffle_next"
+command = "shuffle_down"
+[[keys]]
+keys = "mod+control+j"
+command = "grow_down"
+[[keys]]
+keys = "mod+k"
+command = "up"
 [[keys]]
 keys = "mod+shift+k"
-command = "shuffle_prev"
+command = "shuffle_up"
 [[keys]]
-keys = "mod+shift+Return"
-command = "swap_master"
+keys = "mod+control+k"
+command = "grow_up"
+[[keys]]
+keys = "mod+Left"
+command = "left"
+[[keys]]
+keys = "mod+shift+Left"
+command = "shuffle_left"
+[[keys]]
+keys = "mod+control+Left"
+command = "grow_left"
+[[keys]]
+keys = "mod+Right"
+command = "right"
+[[keys]]
+keys = "mod+shift+Right"
+command = "shuffle_right"
+[[keys]]
+keys = "mod+control+Right"
+command = "grow_right"
+[[keys]]
+keys = "mod+Down"
+command = "down"
+[[keys]]
+keys = "mod+shift+Down"
+command = "shuffle_down"
+[[keys]]
+keys = "mod+control+Down"
+command = "grow_down"
+[[keys]]
+keys = "mod+Up"
+command = "up"
+[[keys]]
+keys = "mod+shift+Up"
+command = "shuffle_up"
+[[keys]]
+keys = "mod+control+Up"
+command = "grow_up"
 [[keys]]
 keys = "mod+space"
 command = "focus_next"
 
 # Layout tuning
 [[keys]]
-keys = "mod+l"
-command = "grow"
-[[keys]]
-keys = "mod+h"
-command = "shrink"
-[[keys]]
 keys = "mod+n"
 command = "normalize"
+[[keys]]
+keys = "mod+shift+Return"
+command = "toggle_split"
 [[keys]]
 keys = "mod+shift+space"
 command = "flip"
@@ -128,7 +185,7 @@ command = "flip"
 keys = "mod+i"
 command = "inc_master"
 [[keys]]
-keys = "mod+d"
+keys = "mod+o"
 command = "dec_master"
 [[keys]]
 keys = "mod+Tab"
@@ -214,6 +271,9 @@ command = "restart"
 [[keys]]
 keys = "mod+control+q"
 command = "quit"
+
+# Any X11 key name works, and so do characters: "mod+eacute" or "mod+é".
+# The system tray: `type = "systray"` in the bar, or `toggle_systray`.
 
 # Media keys
 [[keys]]
@@ -359,6 +419,9 @@ decorations = [{ type = "rect", color = "#313244", radius = 8.0 }]
 [[bar.widgets]]
 type = "volume"
 decorations = [{ type = "rect", color = "#313244", radius = 8.0 }]
+
+[[bar.widgets]]
+type = "systray"
 
 [[bar.widgets]]
 type = "battery"

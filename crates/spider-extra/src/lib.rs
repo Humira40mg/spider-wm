@@ -19,6 +19,7 @@ pub mod color;
 pub mod draw;
 pub mod font;
 pub mod geom;
+pub mod images;
 pub mod popup;
 pub mod state;
 pub mod theme;

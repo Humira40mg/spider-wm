@@ -33,72 +33,36 @@ pub fn to_modmask(m: u16) -> ModMask {
     ModMask::from(m)
 }
 
-/// Keysym for a key name (X11 names: `Return`, `a`, `F1`, `XF86AudioMute`…).
+/// Keysym for a key name: any X11 keysym name (`Return`, `eacute`,
+/// `ampersand`, `XF86AudioMute`…), or a single character (`a`, `é`, `&`).
 pub fn keysym(name: &str) -> Option<u32> {
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
-        // Single printable character: Latin-1 keysyms equal the code point.
-        if (' '..='~').contains(&c) {
-            return Some(c.to_ascii_lowercase() as u32);
-        }
+        // Single character: letters are bound by their lowercase keysym.
+        let c = c.to_lowercase().next().unwrap_or(c);
+        let cp = c as u32;
+        return Some(match cp {
+            // Latin-1 keysyms equal the code point.
+            0x20..=0x7e | 0xa0..=0xff => cp,
+            // Other characters: Unicode keysyms.
+            _ => 0x0100_0000 | cp,
+        });
     }
-    if let Some(n) = name.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
-        if (1..=35).contains(&n) {
-            return Some(0xffbe + n - 1);
-        }
-    }
-    let s = match name {
-        "Return" | "Enter" => 0xff0d,
-        "Tab" => 0xff09,
-        "space" | "Space" => 0x20,
-        "Escape" | "Esc" => 0xff1b,
-        "BackSpace" => 0xff08,
-        "Delete" => 0xffff,
-        "Insert" => 0xff63,
-        "Home" => 0xff50,
-        "End" => 0xff57,
-        "Prior" | "Page_Up" => 0xff55,
-        "Next" | "Page_Down" => 0xff56,
-        "Left" => 0xff51,
-        "Up" => 0xff52,
-        "Right" => 0xff53,
-        "Down" => 0xff54,
-        "Print" => 0xff61,
-        "Pause" => 0xff13,
-        "Menu" => 0xff67,
-        "comma" => 0x2c,
-        "period" => 0x2e,
-        "slash" => 0x2f,
-        "semicolon" => 0x3b,
-        "apostrophe" => 0x27,
-        "grave" => 0x60,
-        "minus" => 0x2d,
-        "equal" => 0x3d,
-        "bracketleft" => 0x5b,
-        "bracketright" => 0x5d,
-        "backslash" => 0x5c,
-        "plus" => 0x2b,
-        "XF86AudioRaiseVolume" => 0x1008ff13,
-        "XF86AudioLowerVolume" => 0x1008ff11,
-        "XF86AudioMute" => 0x1008ff12,
-        "XF86AudioMicMute" => 0x1008ffb2,
-        "XF86AudioPlay" => 0x1008ff14,
-        "XF86AudioPause" => 0x1008ff31,
-        "XF86AudioStop" => 0x1008ff15,
-        "XF86AudioNext" => 0x1008ff17,
-        "XF86AudioPrev" => 0x1008ff16,
-        "XF86MonBrightnessUp" => 0x1008ff02,
-        "XF86MonBrightnessDown" => 0x1008ff03,
-        "XF86Calculator" => 0x1008ff1d,
-        "XF86Explorer" => 0x1008ff5d,
-        "XF86HomePage" => 0x1008ff18,
-        "XF86Mail" => 0x1008ff19,
-        "XF86Search" => 0x1008ff1b,
-        "XF86PowerOff" => 0x1008ff2a,
-        "XF86Sleep" => 0x1008ff2f,
-        _ => return None,
+    let alias = match name {
+        "Enter" => "Return",
+        "Esc" => "Escape",
+        "Space" => "space",
+        "Del" => "Delete",
+        "PageUp" => "Page_Up",
+        "PageDown" => "Page_Down",
+        other => other,
     };
-    Some(s)
+    let table = &crate::keysym_table::KEYSYMS;
+    if let Ok(i) = table.binary_search_by(|(n, _)| n.cmp(&alias)) {
+        return Some(table[i].1);
+    }
+    // Tolerate case mistakes ("return", "xf86audiomute").
+    table.iter().find(|(n, _)| n.eq_ignore_ascii_case(alias)).map(|(_, v)| *v)
 }
 
 /// Parses `"mod+shift+Return"` into (modifier mask, keysym). `modkey` is the
@@ -161,10 +125,15 @@ impl KeyMap {
     }
 
     pub fn keysym(&self, code: u8) -> u32 {
-        if code < self.min || self.per == 0 {
+        self.level(code, 0)
+    }
+
+    /// Keysym at a shift level (0 = plain, 1 = with Shift).
+    pub fn level(&self, code: u8, level: usize) -> u32 {
+        if code < self.min || self.per <= level {
             return 0;
         }
-        self.syms.get((code - self.min) as usize * self.per).copied().unwrap_or(0)
+        self.syms.get((code - self.min) as usize * self.per + level).copied().unwrap_or(0)
     }
 }
 
@@ -178,6 +147,14 @@ mod tests {
         assert_eq!(parse_binding("control+alt+F2", MOD4), Ok((CONTROL | MOD1, 0xffbf)));
         assert_eq!(parse_binding("XF86AudioMute", MOD4), Ok((0, 0x1008ff12)));
         assert!(parse_binding("mod+Nope", MOD4).is_err());
+        // AZERTY: named keysyms and direct characters.
+        assert_eq!(parse_binding("mod+eacute", MOD4), Ok((MOD4, 0xe9)));
+        assert_eq!(parse_binding("mod+é", MOD4), Ok((MOD4, 0xe9)));
+        assert_eq!(parse_binding("mod+ampersand", MOD4), Ok((MOD4, 0x26)));
+        assert_eq!(parse_binding("mod+parenleft", MOD4), Ok((MOD4, 0x28)));
+        assert_eq!(parse_binding("mod+Q", MOD4), Ok((MOD4, 'q' as u32)));
+        assert_eq!(keysym("XF86AudioPlay"), Some(0x1008ff14));
+        assert_eq!(keysym("return"), Some(0xff0d));
         assert!(parse_binding("hyper+a", MOD4).is_err());
         assert_eq!(parse_button("mod+1", MOD4), Ok((MOD4, 1)));
         assert_eq!(parse_button("mod+shift+right", MOD1), Ok((MOD1 | SHIFT, 3)));

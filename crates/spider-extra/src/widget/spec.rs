@@ -4,7 +4,7 @@
 
 use super::builtin;
 use super::{Decorated, Decoration, Graph, GroupBox, GroupBoxStyle, Separator, Spacer, TaskList, TextBox, Widget, WidgetAction};
-use super::misc::{AnalogueClock, Image};
+use super::misc::{AnalogueClock, AnimatedImage, Image};
 use crate::color::Color;
 use crate::draw::Align;
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,8 @@ pub struct WidgetSpec {
     pub on_right_click: Option<String>,
     pub on_scroll_up: Option<String>,
     pub on_scroll_down: Option<String>,
+    /// animated_image: pause on battery.
+    pub pause_on_battery: Option<bool>,
     pub decorations: Vec<Decoration>,
     pub decoration_padding: Option<f32>,
 }
@@ -157,13 +159,27 @@ impl WidgetSpec {
                     Box::new(g)
                 }
                 "image" => {
-                    let mut i = Image::from_png(self.source.as_deref().ok_or("image widget needs `source` (png path)")?);
+                    let mut i = Image::new(self.source.as_deref().ok_or("image widget needs `source` (image path)")?);
                     if let Some(c) = &self.on_click {
                         i = i.on_click(WidgetAction::Command(c.clone()));
                     }
                     Box::new(i)
                 }
                 "analogue_clock" => Box::new(AnalogueClock::default()),
+                "systray" => Box::new(super::Systray::default()),
+                "animated_image" | "gif" => {
+                    let mut a = AnimatedImage::new(self.source.as_deref().ok_or("animated_image needs `source` (gif path)")?);
+                    if let Some(p) = self.padding {
+                        a = a.margin(p);
+                    }
+                    if let Some(i) = self.interval {
+                        a = a.frame_interval(Duration::from_secs_f64(i));
+                    }
+                    if let Some(c) = &self.on_click {
+                        a = a.on_click(WidgetAction::Command(c.clone()));
+                    }
+                    Box::new(a.pause_on_battery(self.pause_on_battery.unwrap_or(false)))
+                }
                 other => return Err(format!("unknown widget type `{other}`")),
             }
         };
