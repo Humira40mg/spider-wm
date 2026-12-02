@@ -25,6 +25,7 @@ The repository contains two crates:
 - Every X11 key name (`eacute`, `ampersand`, `XF86AudioMute`…) or the character itself (`mod+é`). The `mod+1`…`mod+9` bindings also work on **AZERTY** keyboards (where the "1" key produces "&")
 - **System tray** (XEMBED): a `systray` widget in the bar, or a popup with the `toggle_systray` command
 - `rules`: floating, group, size and centering by window class, title or type
+- `keep_rendered`: windows that must keep drawing while their group is hidden (Wine apps, games, 3D viewports captured by tools) stay mapped off-screen at their size instead of being unmapped/Iconic
 - EWMH/ICCCM: `_NET_ACTIVE_WINDOW`, `_NET_WM_STATE_FULLSCREEN`, `_NET_CURRENT_DESKTOP`, struts of external docks (polybar…), `WM_DELETE_WINDOW`, `WM_TAKE_FOCUS`, dialogs and transient windows floating
 - Live config reload (`mod+ctrl+r`); errors are shown as a notification instead of crashing
 - In-place `restart` that keeps windows and groups, even after the binary was updated

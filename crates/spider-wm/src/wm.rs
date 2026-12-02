@@ -63,6 +63,8 @@ pub struct Client {
     can_delete: bool,
     scratch: Option<String>,
     border_pixel: u32,
+    /// Hidden by moving it off-screen instead of unmapping it.
+    keep_rendered: bool,
 }
 
 impl Client {
@@ -554,7 +556,18 @@ impl Wm {
     fn shutdown(&mut self) -> R<()> {
         // Leave every window mapped so the next WM (or a restart) finds them.
         let wins: Vec<Window> = self.clients.keys().copied().collect();
+        let rw = self.conn.setup().roots[0].width_in_pixels as i16;
         for w in wins {
+            // Bring parked (keep_rendered) windows back on screen, except for
+            // a restart: the new instance parks them again without a flash.
+            if !self.restart {
+                if let Ok(g) = self.conn.get_geometry(w)?.reply() {
+                    if g.x >= rw {
+                        let s = self.screens[0].geom;
+                        self.conn.configure_window(w, &ConfigureWindowAux::new().x(s.x).y(s.y))?;
+                    }
+                }
+            }
             self.conn.map_window(w)?;
             self.conn.change_window_attributes(w, &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT))?;
         }
@@ -790,6 +803,7 @@ impl Wm {
         // Click-to-focus: synchronous grab, replayed to the client.
         self.conn.grab_button(false, w, EventMask::BUTTON_PRESS, GrabMode::SYNC, GrabMode::ASYNC, NONE, NONE, ButtonIndex::ANY, ModMask::ANY)?;
 
+        let keep_rendered = self.wants_keep_rendered(&class, &instance, &title, wtype);
         let client = Client {
             win: w,
             title,
@@ -811,6 +825,7 @@ impl Wm {
             can_delete,
             scratch: None,
             border_pixel: 0,
+            keep_rendered,
         };
         debug!("manage {w:#x} '{}' class={} group={} floating={floating}", client.title, client.class, self.groups[group].name);
         self.clients.insert(w, client);
@@ -1024,17 +1039,18 @@ impl Wm {
         Ok(())
     }
 
-    fn configure(&mut self, w: Window, r: Rect, border: u32) -> R<()> {
-        let Some(c) = self.clients.get_mut(&w) else { return Ok(()) };
+    /// Moves/resizes a client; returns false when nothing changed.
+    fn configure(&mut self, w: Window, r: Rect, border: u32) -> R<bool> {
+        let Some(c) = self.clients.get_mut(&w) else { return Ok(false) };
         if c.geom == Some((r, border)) {
-            return Ok(());
+            return Ok(false);
         }
         c.geom = Some((r, border));
         self.conn.configure_window(
             w,
             &ConfigureWindowAux::new().x(r.x).y(r.y).width(r.w.max(1)).height(r.h.max(1)).border_width(border),
         )?;
-        Ok(())
+        Ok(true)
     }
 
     fn raise(&self, w: Window) -> R<()> {
@@ -1055,6 +1071,9 @@ impl Wm {
     }
 
     fn hide(&mut self, w: Window) -> R<()> {
+        if self.clients[&w].keep_rendered {
+            return self.park(w);
+        }
         let c = self.clients.get_mut(&w).unwrap();
         if c.mapped || c.geom.is_none() {
             if c.mapped {
@@ -1067,6 +1086,63 @@ impl Wm {
             self.conn.change_property32(PropMode::REPLACE, w, self.atoms.WM_STATE, self.atoms.WM_STATE, &[3, 0])?;
         }
         Ok(())
+    }
+
+    /// Hides a `keep_rendered` window without unmapping it: it stays mapped
+    /// and in NormalState (an Iconic window is "minimized" for Wine, which
+    /// then stops rendering), at its current size, beyond the right edge of
+    /// the root window where neither the pointer nor the focus can reach it.
+    fn park(&mut self, w: Window) -> R<()> {
+        let (rw, bw) = (self.conn.setup().roots[0].width_in_pixels as i32, self.cfg.general.border_width);
+        let c = &self.clients[&w];
+        let (size, border) = match c.geom {
+            Some((r, b)) if b != u32::MAX => ((r.w, r.h), b),
+            _ => match self.conn.get_geometry(w)?.reply() {
+                Ok(g) => ((g.width as u32, g.height as u32), g.border_width as u32),
+                Err(_) => ((c.float_geom.w, c.float_geom.h), bw),
+            },
+        };
+        let off = Rect::new(rw + 100, 0, size.0, size.1);
+        if self.configure(w, off, border)? {
+            // ICCCM 4.1.5: tell the client where it is (Wine tracks it).
+            self.send_configure_notify(w, off, border)?;
+        }
+        let c = self.clients.get_mut(&w).unwrap();
+        if !c.mapped {
+            c.mapped = true;
+            self.conn.map_window(w)?;
+            self.conn.change_property32(PropMode::REPLACE, w, self.atoms.WM_STATE, self.atoms.WM_STATE, &[1, 0])?;
+        }
+        Ok(())
+    }
+
+    fn send_configure_notify(&self, w: Window, r: Rect, border: u32) -> R<()> {
+        let ev = ConfigureNotifyEvent {
+            response_type: CONFIGURE_NOTIFY_EVENT,
+            sequence: 0,
+            event: w,
+            window: w,
+            above_sibling: NONE,
+            x: r.x as i16,
+            y: r.y as i16,
+            width: r.w as u16,
+            height: r.h as u16,
+            border_width: border as u16,
+            override_redirect: false,
+        };
+        self.conn.send_event(false, w, EventMask::STRUCTURE_NOTIFY, ev)?;
+        Ok(())
+    }
+
+    /// `general.keep_rendered` (class or instance) or a matching rule.
+    fn wants_keep_rendered(&self, class: &str, instance: &str, title: &str, wtype: &str) -> bool {
+        let mut keep = self.cfg.general.keep_rendered.iter().any(|n| n.eq_ignore_ascii_case(class) || n.eq_ignore_ascii_case(instance));
+        for r in &self.cfg.rules {
+            if let Some(k) = r.keep_rendered.filter(|_| r.matcher.matches(class, instance, title, wtype)) {
+                keep = k;
+            }
+        }
+        keep
     }
 
     /// The window that should have the input focus.
@@ -1323,21 +1399,8 @@ impl Wm {
                 return self.refresh();
             }
             // Tiled: tell the client where it really is.
-            if let Some((r, b)) = c.geom {
-                let ev = ConfigureNotifyEvent {
-                    response_type: CONFIGURE_NOTIFY_EVENT,
-                    sequence: 0,
-                    event: e.window,
-                    window: e.window,
-                    above_sibling: NONE,
-                    x: r.x as i16,
-                    y: r.y as i16,
-                    width: r.w as u16,
-                    height: r.h as u16,
-                    border_width: b as u16,
-                    override_redirect: false,
-                };
-                self.conn.send_event(false, e.window, EventMask::STRUCTURE_NOTIFY, ev)?;
+            if let Some((r, b)) = c.geom.filter(|(_, b)| *b != u32::MAX) {
+                self.send_configure_notify(e.window, r, b)?;
             }
             return Ok(());
         }
@@ -2185,6 +2248,11 @@ impl Wm {
             self.screens[si].group = gi;
             self.screens[si].prev_group = gi;
             self.groups[gi].screen = Some(si);
+        }
+        let keep: Vec<(Window, bool)> =
+            self.clients.values().map(|c| (c.win, self.wants_keep_rendered(&c.class, &c.instance, &c.title, &c.wtype))).collect();
+        for (w, k) in keep {
+            self.clients.get_mut(&w).unwrap().keep_rendered = k;
         }
         for c in self.clients.values_mut() {
             c.geom = None;

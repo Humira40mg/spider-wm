@@ -23,6 +23,11 @@ auto_fullscreen = true
 group_keys = true               # mod+N / mod+shift+N for every group
                                 # (also works on AZERTY: the "1" key gives "&")
 wmname = "Spider"
+# Windows (WM_CLASS class or instance) that keep rendering on hidden groups:
+# they stay mapped off-screen instead of being unmapped/Iconic, which Wine
+# and some games treat as "minimized" (they stop drawing, captures go black).
+# Also available per rule: `keep_rendered = true`.
+keep_rendered = []              # e.g. ["robloxstudiobeta.exe"]
 
 [theme]
 font = "Noto Sans"
