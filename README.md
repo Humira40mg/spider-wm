@@ -1,67 +1,67 @@
 # 🕷 Spider Window Manager
 
-Un gestionnaire de fenêtres **tiling pour X11, écrit entièrement en Rust**, inspiré de [Qtile](https://github.com/qtile/qtile) et [qtile-extras](https://github.com/elParaguayo/qtile-extras).
+A **tiling window manager for X11, written entirely in Rust**, inspired by [Qtile](https://github.com/qtile/qtile) and [qtile-extras](https://github.com/elParaguayo/qtile-extras).
 
-Le dépôt contient deux crates :
+The repository contains two crates:
 
-| Crate | Rôle | Équivalent Qtile |
+| Crate | Role | Qtile equivalent |
 |---|---|---|
-| [`spider-wm`](crates/spider-wm) | le gestionnaire de fenêtres, la config, `spiderctl` | `libqtile` |
-| [`spider-extra`](crates/spider-extra) | la bibliothèque de dessin, de **widgets**, de **barre** et de **popups** | `qtile-extras` + `libqtile.widget` |
+| [`spider-wm`](crates/spider-wm) | the window manager, its config and `spiderctl` | `libqtile` |
+| [`spider-extra`](crates/spider-extra) | the drawing, **widget**, **bar** and **popup** library | `qtile-extras` + `libqtile.widget` |
 
-![Popups, menu et notifications](docs/screenshots/popups.png)
+![Popups, menu and notifications](docs/screenshots/popups.png)
 
-## Fonctionnalités
+## Features
 
-**Gestion des fenêtres**
-- 12 layouts : `columns` (le vrai `Columns` de Qtile : colonnes redimensionnables, `shuffle_left/right` qui crée une colonne au bord, `toggle_split`), `monadtall`, `monadwide`, `max`, `bsp`, `spiral`, `matrix`, `ratiotile`, `verticaltile`, `centermaster`, `floating` (+ alias `tile`). Redimensionnables (`grow_left/right/up/down`, `normalize`, `flip`, `inc_master`…)
-- Focus et déplacement **directionnels** comme `lazy.layout.left()` : `left`/`right`/`up`/`down`, `shuffle_left`…, d'après la position réelle des fenêtres (tous layouts, fenêtres flottantes comprises)
-- Groupes (espaces de travail) avec règles d'affectation automatique, commandes au premier affichage, échange entre écrans comme dans Qtile
-- Multi-écran (RandR, avec repli Xinerama), une barre par écran
-- Fenêtres flottantes : déplacement et redimensionnement à la souris (`mod+clic gauche` / `mod+clic droit`), centrage, déplacement au clavier, passage d'un écran à l'autre en glissant
-- Plein écran, maximisation, minimisation, urgence (bordure et widget)
-- **Scratchpads** (les `DropDown` de Qtile) qui suivent le groupe courant
-- **Key chords** / modes (`chord resize`, puis `h`/`l`…, `Échap` pour sortir)
-- Tous les noms de touches X11 (`eacute`, `ampersand`, `XF86AudioMute`…) ou directement le caractère (`mod+é`). Les raccourcis `mod+1`…`mod+9` marchent aussi en **AZERTY** (la touche « 1 » donne « & »)
-- **Systray** (XEMBED) : widget `systray` dans la barre, ou popup avec la commande `toggle_systray`
-- Règles (`rules`) : flottant, groupe, taille, centrage par classe, titre ou type de fenêtre
-- EWMH/ICCCM : `_NET_ACTIVE_WINDOW`, `_NET_WM_STATE_FULLSCREEN`, `_NET_CURRENT_DESKTOP`, struts des docks externes (polybar…), `WM_DELETE_WINDOW`, `WM_TAKE_FOCUS`, dialogues et fenêtres transitoires en flottant
-- Rechargement de la config à chaud (`mod+ctrl+r`), erreurs affichées en notification sans planter
-- `restart` en place qui conserve fenêtres et groupes, y compris après une mise à jour du binaire
-- IPC par socket Unix et CLI `spiderctl` (l'équivalent de `qtile cmd-obj`)
+**Window management**
+- 12 layouts: `columns` (Qtile's actual `Columns`: resizable columns, `shuffle_left/right` that creates a new column at the edge, `toggle_split`), `monadtall`, `monadwide`, `max`, `bsp`, `spiral`, `matrix`, `ratiotile`, `verticaltile`, `centermaster`, `floating` (plus the `tile` alias). All resizable (`grow_left/right/up/down`, `normalize`, `flip`, `inc_master`…)
+- **Directional** focus and movement like `lazy.layout.left()`: `left`/`right`/`up`/`down`, `shuffle_left`…, based on the actual window positions (every layout, floating windows included)
+- Groups (workspaces) with automatic assignment rules, spawn-on-first-show commands, and swapping between screens like Qtile
+- Multi-monitor (RandR, with Xinerama fallback), one bar per screen
+- Floating windows: move and resize with the mouse (`mod+left click` / `mod+right click`), centering, keyboard movement, drag across screens
+- Fullscreen, maximize, minimize, urgency (border and widget)
+- **Scratchpads** (Qtile's `DropDown`) that follow the current group
+- **Key chords** / modes (`chord resize`, then `h`/`l`…, `Escape` to leave)
+- Every X11 key name (`eacute`, `ampersand`, `XF86AudioMute`…) or the character itself (`mod+é`). The `mod+1`…`mod+9` bindings also work on **AZERTY** keyboards (where the "1" key produces "&")
+- **System tray** (XEMBED): a `systray` widget in the bar, or a popup with the `toggle_systray` command
+- `rules`: floating, group, size and centering by window class, title or type
+- EWMH/ICCCM: `_NET_ACTIVE_WINDOW`, `_NET_WM_STATE_FULLSCREEN`, `_NET_CURRENT_DESKTOP`, struts of external docks (polybar…), `WM_DELETE_WINDOW`, `WM_TAKE_FOCUS`, dialogs and transient windows floating
+- Live config reload (`mod+ctrl+r`); errors are shown as a notification instead of crashing
+- In-place `restart` that keeps windows and groups, even after the binary was updated
+- IPC over a Unix socket and the `spiderctl` CLI (the equivalent of `qtile cmd-obj`)
 
-**Barre et widgets (`spider-extra`)**
-- Barre flottante ou collée, arrondie, avec dégradé ou bordure, en haut ou en bas
-- Widgets : `groupbox`, `systray`, `animated_image` (GIF animé, en pause sur batterie si voulu), `window_name`, `tasklist`, `current_layout`, `window_count`, `chord`, `clock` (avec calendrier au clic), `cpu`, `memory`, `battery`, `volume` (molette, mute, popup avec curseur), `net`, `load`, `thermal`, `backlight`, `disk`, `graph` (CPU/RAM/réseau), `analogue_clock`, `image` (PNG, JPEG, WebP, SVG), `launcher`, `script` (n'importe quelle commande shell, exécutée en arrière-plan), `text`, `spacer`, `sep`, `quick_exit`
-- **Décorations** façon qtile-extras sur n'importe quel widget : rectangle arrondi, dégradé, contour, soulignement, *powerline* (flèches, arrondis, slashs)
-- **Widgets perso** : en TOML (widget `script`) sans recompiler, ou en Rust via le trait `Widget` (`next_poll()` pour les animations)
-- Redessin partiel : seul le widget qui change est redessiné et envoyé au serveur X (horloge, GIF…), pas toute la barre
+**Bar and widgets (`spider-extra`)**
+- Floating or docked bar, rounded, with a gradient or border, at the top or bottom
+- Widgets: `groupbox`, `systray`, `animated_image` (animated GIF, optionally paused on battery), `window_name`, `tasklist`, `current_layout`, `window_count`, `chord`, `clock` (calendar on click), `cpu`, `memory`, `battery`, `volume` (scroll wheel, mute, popup with a slider), `net`, `load`, `thermal`, `backlight`, `disk`, `graph` (CPU/RAM/network), `analogue_clock`, `image` (PNG, JPEG, WebP, SVG), `launcher`, `script` (any shell command, run in the background), `text`, `spacer`, `sep`, `quick_exit`
+- qtile-extras style **decorations** on any widget: rounded rectangle, gradient, border, underline, *powerline* (arrows, rounded, slashes)
+- **Custom widgets**: in TOML (the `script` widget) without recompiling, or in Rust through the `Widget` trait (`next_poll()` for animations)
+- Partial redraw: only the widget that changed is redrawn and sent to the X server (clock, GIF…), not the whole bar
 
 **Popups (`spider-extra::popup`)**
-- Toolkit déclaratif : titre, texte (retour à la ligne auto), boutons, rangées de boutons, barre de progression, curseurs **horizontaux ou verticaux**, images (PNG, JPEG, WebP, SVG), séparateur, zone de dessin libre
-- Placement empilé, ou **relatif** comme `PopupRelativeLayout` (`Popup::place(x, y, w, h, item)` en fractions)
-- **Callbacks Rust** (`on_click`, `on_change`) et éléments nommés modifiables pendant que le popup est ouvert (`set_text`, `set_value`… comme `update_controls`), rafraîchissement périodique (`refresh_every`)
-- `hide_on_mouse_leave` : fermeture quand la souris sort
-- Coins réellement arrondis (extension SHAPE, sans compositeur)
-- Navigation clavier (flèches, Tab, Entrée, Échap) et souris (survol, clic, glisser)
-- `Menu` (menus d'alimentation, d'applications…), `Notification` empilées, popups ancrées sous le widget cliqué, délai d'expiration
-- Utilisable **depuis le WM**, **depuis un widget**, **depuis un script** (`spiderctl popup-json`) ou **depuis n'importe quel programme Rust**, même sous un autre WM (`run_standalone`)
+- Declarative toolkit: title, text (with word wrap), buttons, button rows, progress bar, **horizontal or vertical** sliders, images (PNG, JPEG, WebP, SVG), separator, free-form drawing area
+- Stacked placement, or **relative** placement like `PopupRelativeLayout` (`Popup::place(x, y, w, h, item)` in fractions)
+- **Rust callbacks** (`on_click`, `on_change`) and named items that can be changed while the popup is open (`set_text`, `set_value`… like `update_controls`), periodic refresh (`refresh_every`)
+- `hide_on_mouse_leave`: closes when the pointer leaves the popup
+- Truly rounded corners (SHAPE extension, no compositor needed)
+- Keyboard (arrows, Tab, Enter, Escape) and mouse (hover, click, drag) navigation
+- `Menu` (power menus, app menus…), stacked `Notification`s, popups anchored under the clicked widget, timeouts
+- Usable **from the WM**, **from a widget**, **from a script** (`spiderctl popup-json`) or **from any Rust program**, even under another WM (`run_standalone`)
 
 ## Installation
 
-Il faut Rust ≥ 1.88. Aucune bibliothèque système n'est requise : la crate `x11rb` parle directement le protocole X11, et le rendu se fait en Rust pur avec `tiny-skia` et `fontdue`.
+Requires Rust ≥ 1.88. No system library is needed: the `x11rb` crate speaks the X11 protocol directly, and rendering is pure Rust with `tiny-skia` and `fontdue`.
 
 ```bash
 git clone https://github.com/Humira40mg/spider-wm
 cd spider-wm
 cargo build --release
 sudo install -Dm755 target/release/spider-wm target/release/spiderctl -t /usr/local/bin
-sudo install -Dm644 spider.desktop /usr/share/xsessions/spider.desktop   # pour GDM/SDDM/LightDM
+sudo install -Dm644 spider.desktop /usr/share/xsessions/spider.desktop   # for GDM/SDDM/LightDM/Ly
 ```
 
-Sans gestionnaire de connexion, ajoute `exec spider-wm` à `~/.xinitrc`.
+Without a display manager, add `exec spider-wm` to `~/.xinitrc`.
 
-Pour l'essayer sans quitter ta session actuelle :
+To try it without leaving your current session:
 
 ```bash
 Xephyr :5 -screen 1280x800 &
@@ -73,15 +73,15 @@ DISPLAY=:5 target/release/spider-wm
 ```bash
 mkdir -p ~/.config/spider
 spiderctl default-config > ~/.config/spider/config.toml
-spider-wm --check            # valide le fichier sans lancer le WM
+spider-wm --check            # validates the file without starting the WM
 ```
 
-La config par défaut ([`crates/spider-wm/config/default.toml`](crates/spider-wm/config/default.toml)) est commentée et reprend les raccourcis par défaut de Qtile. Extraits :
+The default config ([`crates/spider-wm/config/default.toml`](crates/spider-wm/config/default.toml)) is commented and follows Qtile's default key bindings. Excerpts:
 
 ```toml
 [general]
 modkey = "mod4"          # Super
-margin = 4               # espace entre les fenêtres
+margin = 4               # gap between windows
 
 [[keys]]
 keys = "mod+Return"
@@ -97,18 +97,18 @@ command = "alacritty --class spider-scratch"
 class = "spider-scratch"
 
 [[bar.widgets]]
-type = "script"                       # widget perso sans recompiler
+type = "script"                       # custom widget, no recompilation
 command = "curl -s 'wttr.in/Paris?format=%t'"
 interval = 600
 on_click = "spawn firefox https://wttr.in/Paris"
 decorations = [{ type = "powerline", color = "#313244", shape = "arrow_right" }]
 ```
 
-Toutes les commandes (`spiderctl commands`) : `spawn`, `kill`, `focus_next`, `shuffle_next`, `swap_master`, `next_layout`, `set_layout`, `grow`, `shrink`, `normalize`, `flip`, `toggle_floating`, `toggle_fullscreen`, `toggle_maximize`, `to_group`, `move_to_group`, `move_and_follow`, `next_group`, `last_group`, `to_screen`, `move_to_screen`, `toggle_scratchpad`, `menu`, `chord`, `toggle_bar`, `notify`, `popup`, `reload`, `restart`, `quit`… Plusieurs commandes s'enchaînent avec ` ; `.
+All commands (`spiderctl commands`): `spawn`, `kill`, `focus_next`, `shuffle_next`, `swap_master`, `next_layout`, `set_layout`, `grow`, `shrink`, `normalize`, `flip`, `toggle_floating`, `toggle_fullscreen`, `toggle_maximize`, `to_group`, `move_to_group`, `move_and_follow`, `next_group`, `last_group`, `to_screen`, `move_to_screen`, `toggle_scratchpad`, `menu`, `chord`, `toggle_bar`, `notify`, `popup`, `reload`, `restart`, `quit`… Chain several commands with ` ; `.
 
-## Écrire ses propres widgets en Rust
+## Writing your own widgets in Rust
 
-Comme la config Python de Qtile, ta config peut être un programme Rust (voir [`examples/custom_config.rs`](crates/spider-wm/examples/custom_config.rs), qui implémente un minuteur Pomodoro dessiné à la main) :
+Just like Qtile's Python config, your config can be a Rust program (see [`examples/custom_config.rs`](crates/spider-wm/examples/custom_config.rs), which implements a hand-drawn Pomodoro timer):
 
 ```rust
 use spider_extra::widget::{builtin, GroupBox, TextBox, Decorated};
@@ -119,7 +119,7 @@ fn main() {
     let cfg = spider_wm::Config::default_config().widgets(|_screen| vec![
         Box::new(GroupBox::default()),
         Box::new(builtin::window_name()),
-        // N'importe quelle closure devient un widget :
+        // Any closure becomes a widget:
         Box::new(TextBox::new("uptime").source(Some(Duration::from_secs(60)), |_state| {
             let up = std::fs::read_to_string("/proc/uptime").unwrap_or_default();
             format!("up {}s", up.split('.').next().unwrap_or("?"))
@@ -130,19 +130,19 @@ fn main() {
 }
 ```
 
-Pour un contrôle total (dessin, souris, popups), implémente le trait :
+For full control (drawing, mouse, popups), implement the trait:
 
 ```rust
 pub trait Widget {
     fn name(&self) -> &str;
-    fn length(&mut self, ctx: &DrawCtx) -> Length;            // Fixed(px) ou Stretch
-    fn poll(&mut self, state: &WmState) -> bool;              // true = à redessiner
+    fn length(&mut self, ctx: &DrawCtx) -> Length;            // Fixed(px) or Stretch
+    fn poll(&mut self, state: &WmState) -> bool;              // true = needs redraw
     fn draw(&mut self, cv: &mut Canvas, x: f32, w: f32, ctx: &DrawCtx);
     fn click(&mut self, button: u8, x: f32, ctx: &DrawCtx) -> Option<WidgetAction>;
 }
 ```
 
-![Widget personnalisé](docs/screenshots/custom-widget.png)
+![Custom widget](docs/screenshots/custom-widget.png)
 
 ## Popups
 
@@ -151,64 +151,66 @@ use spider_extra::popup::{Popup, run_standalone};
 
 let p = Popup::new("backup")
     .width(340)
-    .title("Sauvegarde")
-    .text("Copie vers le NAS…")
+    .title("Backup")
+    .text("Copying to the NAS…")
     .progress(0.65)
     .slider("spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ {}%", 0.4)
-    .buttons(&[("ok", "OK"), ("cancel", "Annuler")]);
-let events = run_standalone(p)?;   // fonctionne même sous un autre WM
+    .buttons(&[("ok", "OK"), ("cancel", "Cancel")]);
+let events = run_standalone(p)?;   // works even under another WM
 ```
 
-Depuis un widget, renvoie `WidgetAction::Popup(Box::new(popup))` : elle s'ouvre sous le widget. Depuis un script shell :
+From a widget, return `WidgetAction::Popup(Box::new(popup))`: it opens under the widget. From a shell script:
 
 ```bash
-spiderctl notify "Build terminé" "cargo build en 12 s"
+spiderctl notify "Build finished" "cargo build in 12 s"
 spiderctl popup-json '{"title":"Backup","progress":0.6,"position":"bottom_right",
-  "buttons":[{"label":"Ouvrir","command":"spawn thunar ~/backup"}]}'
+  "buttons":[{"label":"Open","command":"spawn thunar ~/backup"}]}'
 ```
 
-![Calendrier](docs/screenshots/calendar.png)
+![Calendar](docs/screenshots/calendar.png)
 
 ## Architecture
 
 ```
 crates/
-├── spider-extra/         bibliothèque réutilisable
-│   ├── draw.rs           canvas (tiny-skia) + texte (fontdue, polices de secours)
-│   ├── bar.rs            mise en page et rendu de la barre
-│   ├── widget/           trait Widget, widgets intégrés, décorations, spec TOML
-│   ├── popup.rs          toolkit de popups, menus, notifications, PopupManager
-│   └── x.rs              envoi d'un canvas vers X11, masques SHAPE
+├── spider-extra/         reusable library
+│   ├── draw.rs           canvas (tiny-skia) + text (fontdue, fallback fonts)
+│   ├── bar.rs            bar layout and rendering
+│   ├── images.rs         image loading (PNG/JPEG/WebP/GIF/SVG), cached
+│   ├── widget/           Widget trait, built-in widgets, decorations, TOML spec
+│   ├── popup.rs          popup toolkit, menus, notifications, PopupManager
+│   └── x.rs              sending a canvas to X11, SHAPE masks
 └── spider-wm/
-    ├── wm.rs             cœur : événements X11, groupes, écrans, focus, EWMH
-    ├── layout.rs         layouts (fonctions pures, testées)
-    ├── config.rs         config TOML + API Rust
-    ├── command.rs        commandes (équivalent de lazy.*)
-    ├── keys.rs           parsing des raccourcis, keysyms
-    ├── ipc.rs            socket Unix, popups JSON
+    ├── wm.rs             core: X11 events, groups, screens, focus, EWMH
+    ├── layout.rs         layouts (pure functions, tested)
+    ├── tray.rs           XEMBED system tray
+    ├── config.rs         TOML config + Rust API
+    ├── command.rs        commands (the equivalent of lazy.*)
+    ├── keys.rs           key binding parsing, keysyms
+    ├── ipc.rs            Unix socket, JSON popups
     └── bin/spiderctl.rs
 ```
 
-Le cœur suit un principe simple : chaque commande modifie le modèle (clients, groupes, écrans), puis `refresh()` pousse ce modèle vers le serveur X en n'envoyant que ce qui a changé. La boucle principale fait un `poll()` sur la socket X et la socket IPC, et ne se réveille que deux fois par seconde pour les widgets.
+The core follows a simple principle: every command changes the model (clients, groups, screens), then `refresh()` pushes that model to the X server, sending only what changed. The main loop `poll()`s the X socket and the IPC socket, and otherwise wakes up twice per second for widgets, or sooner when one asks for it (`next_poll`, e.g. the next GIF frame).
 
-## Limites actuelles
+## Current limitations
 
-Ce qui existe dans Qtile mais pas encore dans Spider :
-- **Wayland** : Spider ne fonctionne que sous X11.
-- **StatusNotifierItem** (icônes D-Bus des applis récentes) : seul le systray XEMBED est géré.
-- **Démon de notifications D-Bus** : les notifications passent par `spiderctl notify` ou l'API Rust. Spider ne remplace pas encore dunst.
-- Layouts `Plasma`, `TreeTab`, `Stack`, `Slice`, `Zoomy` : non implémentés (l'interface `Layout::arrange_windows` permet maintenant des layouts qui suivent chaque fenêtre).
-- Pas de compositing : opacité et ombres nécessitent un compositeur externe (picom).
+What Qtile has that Spider doesn't yet:
+- **Wayland**: Spider only runs on X11.
+- **StatusNotifierItem** (D-Bus tray icons of newer apps): only the XEMBED tray is supported.
+- **D-Bus notification daemon**: notifications go through `spiderctl notify` or the Rust API. Spider doesn't replace dunst yet.
+- `Plasma`, `TreeTab`, `Stack`, `Slice`, `Zoomy` layouts: not implemented (the `Layout::arrange_windows` interface now allows layouts that track individual windows).
+- No compositing: opacity and shadows need an external compositor (picom).
 
 ## Tests
 
 ```bash
-cargo test     # layouts, parsing config/touches/commandes, popups, widgets
+cargo test     # layouts, config/key/command parsing, popups, widgets
 cargo clippy --all-targets
 ```
 
-`examples/testwin.rs` est un client X minimal pour tester le WM dans Xvfb ou Xephyr sans vraies applications.
+`examples/testwin.rs` is a minimal X client for testing the WM in Xvfb or Xephyr without real applications.
 
-## Licence
+## License
 
 MIT
