@@ -1,0 +1,375 @@
+# Spider Window Manager — default configuration
+#
+# Copy it with `spiderctl default-config > ~/.config/spider/config.toml`,
+# edit, then reload with mod+ctrl+r (no restart needed).
+# Every command usable here is listed by `spiderctl commands`.
+
+autostart = []
+
+[general]
+modkey = "mod4"                 # Super. Use "mod1" for Alt.
+terminal = "alacritty"
+launcher = "rofi -show drun"
+border_width = 2
+border_focus = "#89b4fa"
+border_normal = "#313244"
+border_urgent = "#f38ba8"
+margin = 4
+smart_gaps = false
+focus_follows_mouse = true
+cursor_warp = false
+bring_front_click = true
+auto_fullscreen = true
+group_keys = true               # mod+N / mod+shift+N for every group
+wmname = "Spider"
+
+[theme]
+font = "Noto Sans"
+font_size = 14.0
+fg = "#cdd6f4"
+bg = "#1e1e2e"
+accent = "#89b4fa"
+dim = "#6c7086"
+urgent = "#f38ba8"
+padding = 6.0
+
+# ---------------------------------------------------------------- layouts
+[[layouts]]
+name = "monadtall"
+ratio = 0.55
+
+[[layouts]]
+name = "max"
+
+[[layouts]]
+name = "bsp"
+
+[[layouts]]
+name = "columns"
+columns = 2
+
+[[layouts]]
+name = "matrix"
+
+[[layouts]]
+name = "spiral"
+
+[[layouts]]
+name = "centermaster"
+
+[[layouts]]
+name = "floating"
+
+# ----------------------------------------------------------------- groups
+[[groups]]
+name = "1"
+
+[[groups]]
+name = "2"
+
+[[groups]]
+name = "3"
+
+[[groups]]
+name = "4"
+
+[[groups]]
+name = "5"
+
+[[groups]]
+name = "6"
+
+[[groups]]
+name = "7"
+
+[[groups]]
+name = "8"
+
+[[groups]]
+name = "9"
+
+matches = [{ class = "discord" }, { class = "Spotify" }]
+
+# ------------------------------------------------------------------- keys
+# Focus / move windows
+[[keys]]
+keys = "mod+j"
+command = "focus_next"
+[[keys]]
+keys = "mod+k"
+command = "focus_prev"
+[[keys]]
+keys = "mod+shift+j"
+command = "shuffle_next"
+[[keys]]
+keys = "mod+shift+k"
+command = "shuffle_prev"
+[[keys]]
+keys = "mod+shift+Return"
+command = "swap_master"
+[[keys]]
+keys = "mod+space"
+command = "focus_next"
+
+# Layout tuning
+[[keys]]
+keys = "mod+l"
+command = "grow"
+[[keys]]
+keys = "mod+h"
+command = "shrink"
+[[keys]]
+keys = "mod+n"
+command = "normalize"
+[[keys]]
+keys = "mod+shift+space"
+command = "flip"
+[[keys]]
+keys = "mod+i"
+command = "inc_master"
+[[keys]]
+keys = "mod+d"
+command = "dec_master"
+[[keys]]
+keys = "mod+Tab"
+command = "next_layout"
+[[keys]]
+keys = "mod+shift+Tab"
+command = "prev_layout"
+
+# Window state
+[[keys]]
+keys = "mod+w"
+command = "kill"
+[[keys]]
+keys = "mod+f"
+command = "toggle_fullscreen"
+[[keys]]
+keys = "mod+t"
+command = "toggle_floating"
+[[keys]]
+keys = "mod+m"
+command = "toggle_maximize"
+[[keys]]
+keys = "mod+shift+m"
+command = "unminimize_all"
+[[keys]]
+keys = "mod+c"
+command = "float_center"
+
+# Groups & screens
+[[keys]]
+keys = "mod+Right"
+command = "next_group"
+[[keys]]
+keys = "mod+Left"
+command = "prev_group"
+[[keys]]
+keys = "mod+grave"
+command = "last_group"
+[[keys]]
+keys = "mod+period"
+command = "next_screen"
+[[keys]]
+keys = "mod+comma"
+command = "prev_screen"
+[[keys]]
+keys = "mod+u"
+command = "focus_urgent"
+
+# Programs
+[[keys]]
+keys = "mod+Return"
+command = "spawn alacritty || xterm"
+[[keys]]
+keys = "mod+r"
+command = "spawn rofi -show drun || dmenu_run"
+[[keys]]
+keys = "mod+e"
+command = "toggle_scratchpad term"
+
+# Popups (Spider Extra)
+[[keys]]
+keys = "mod+x"
+command = "menu power"
+[[keys]]
+keys = "mod+p"
+command = "menu apps"
+[[keys]]
+keys = "mod+b"
+command = "toggle_bar"
+
+# Key chord: mod+ctrl+w then h/j/k/l/n, Escape to leave
+[[keys]]
+keys = "mod+control+w"
+command = "chord resize"
+
+# Spider itself
+[[keys]]
+keys = "mod+control+r"
+command = "reload"
+[[keys]]
+keys = "mod+control+shift+r"
+command = "restart"
+[[keys]]
+keys = "mod+control+q"
+command = "quit"
+
+# Media keys
+[[keys]]
+keys = "XF86AudioRaiseVolume"
+command = "spawn wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+"
+[[keys]]
+keys = "XF86AudioLowerVolume"
+command = "spawn wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"
+[[keys]]
+keys = "XF86AudioMute"
+command = "spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
+[[keys]]
+keys = "XF86MonBrightnessUp"
+command = "spawn brightnessctl set +5%"
+[[keys]]
+keys = "XF86MonBrightnessDown"
+command = "spawn brightnessctl set 5%-"
+[[keys]]
+keys = "Print"
+command = "spawn flameshot gui || scrot"
+
+[modes]
+resize = [
+  { keys = "h", command = "shrink" },
+  { keys = "l", command = "grow" },
+  { keys = "j", command = "grow" },
+  { keys = "k", command = "shrink" },
+  { keys = "n", command = "normalize" },
+  { keys = "Return", command = "chord_exit" },
+]
+
+# ------------------------------------------------------------------ mouse
+[[mouse]]
+button = "mod+1"
+action = "move"
+[[mouse]]
+button = "mod+3"
+action = "resize"
+[[mouse]]
+button = "mod+2"
+action = "toggle_floating"
+
+# ----------------------------------------------------------------- rules
+[[rules]]
+type = "dialog"
+floating = true
+center = true
+
+[[rules]]
+class = "pavucontrol"
+floating = true
+size = [800, 500]
+center = true
+
+[[rules]]
+class = "Arandr"
+floating = true
+
+[[rules]]
+title = "Picture-in-Picture"
+floating = true
+
+# ------------------------------------------------------------ scratchpads
+[[scratchpads]]
+name = "term"
+command = "alacritty --class spider-scratch || xterm -class spider-scratch"
+class = "spider-scratch"
+width = 0.6
+height = 0.6
+
+# ------------------------------------------------------------------ menus
+[[menus]]
+name = "power"
+title = "Session"
+entries = [
+  { label = "  Lock", command = "spawn loginctl lock-session" },
+  { label = "  Reload Spider", command = "reload" },
+  { label = "  Log out", command = "quit" },
+  { label = "  Suspend", command = "spawn systemctl suspend" },
+  { label = "  Reboot", command = "spawn systemctl reboot" },
+  { label = "  Power off", command = "spawn systemctl poweroff" },
+]
+
+[[menus]]
+name = "apps"
+title = "Applications"
+entries = [
+  { label = "Terminal", command = "spawn alacritty || xterm" },
+  { label = "Web browser", command = "spawn firefox" },
+  { label = "Files", command = "spawn thunar || nautilus || pcmanfm" },
+  { label = "Editor", command = "spawn code || gedit || mousepad" },
+]
+
+# -------------------------------------------------------------------- bar
+[bar]
+height = 30
+position = "top"
+margin = [6, 8, 0, 8]       # top, right, bottom, left — floating bar
+radius = 10.0
+padding = 6.0
+spacing = 4.0
+
+[[bar.widgets]]
+type = "text"
+text = "🕷"
+size = 18.0
+on_click = "menu apps"
+
+[[bar.widgets]]
+type = "groupbox"
+style = "block"
+
+[[bar.widgets]]
+type = "sep"
+
+[[bar.widgets]]
+type = "current_layout"
+fg = "#f9e2af"
+
+[[bar.widgets]]
+type = "window_count"
+fg = "#6c7086"
+
+[[bar.widgets]]
+type = "chord"
+
+[[bar.widgets]]
+type = "window_name"
+
+[[bar.widgets]]
+type = "graph"
+source = "cpu"
+width = 50.0
+
+[[bar.widgets]]
+type = "cpu"
+decorations = [{ type = "rect", color = "#313244", radius = 8.0 }]
+
+[[bar.widgets]]
+type = "memory"
+decorations = [{ type = "rect", color = "#313244", radius = 8.0 }]
+
+[[bar.widgets]]
+type = "volume"
+decorations = [{ type = "rect", color = "#313244", radius = 8.0 }]
+
+[[bar.widgets]]
+type = "battery"
+decorations = [{ type = "rect", color = "#313244", radius = 8.0 }]
+
+[[bar.widgets]]
+type = "clock"
+format = "%a %d %b  %H:%M"
+fg = "#1e1e2e"
+decorations = [{ type = "rect", gradient = ["#89b4fa", "#cba6f7"], radius = 8.0 }]
+
+[[bar.widgets]]
+type = "quick_exit"
+fg = "#f38ba8"

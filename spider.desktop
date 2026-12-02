@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Spider
+Comment=Spider Window Manager — tiling WM in Rust inspired by Qtile
+Exec=spider-wm
+Type=Application
+Keywords=wm;tiling

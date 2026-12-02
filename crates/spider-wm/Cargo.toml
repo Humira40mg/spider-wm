@@ -1,0 +1,19 @@
+[package]
+name = "spider-wm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Spider Window Manager: a tiling X11 window manager in Rust inspired by Qtile"
+keywords = ["x11", "window-manager", "tiling", "qtile"]
+readme = "../../README.md"
+
+[dependencies]
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+spider-extra = { version = "0.1.0", path = "../spider-extra" }
+toml = "1.2.3"
+x11rb = { version = "0.14.0", features = ["shape", "randr", "xinerama"] }

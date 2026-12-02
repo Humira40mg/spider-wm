@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/spider-extra", "crates/spider-wm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Spider contributors"]
+repository = "https://github.com/Humira40mg/spider-wm"
+rust-version = "1.82"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+opt-level = 3
+strip = true
+
+# Keep dependencies fast in debug builds (font parsing, rasterisation).
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,2131 @@
+//! The window manager core: X11 event handling, groups, screens, focus.
+//!
+//! Design: every command mutates the model (clients, groups, screens) and then
+//! calls [`Wm::refresh`], which pushes the model to the X server (geometry,
+//! mapping, stacking, focus, EWMH properties). Requests are only sent when a
+//! value actually changes, so `refresh` is cheap.
+
+use crate::command::Cmd;
+use crate::config::Config;
+use crate::ipc::Ipc;
+use crate::keys::{self, KeyMap};
+use crate::layout::{self, Layout};
+use crate::xutil::{self, Atoms};
+use spider_extra::bar::{Bar, BarPosition};
+use spider_extra::popup::{Menu, Notification, Popup, PopupEvent, PopupManager, PopupPos, Urgency};
+use spider_extra::x::{put_canvas, shape_from_alpha};
+use spider_extra::{GroupInfo, Rect, WidgetAction, WindowInfo, WmState};
+use std::collections::HashMap;
+use std::error::Error;
+use std::os::unix::io::AsRawFd;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::randr::{self, ConnectionExt as _};
+use x11rb::protocol::xinerama::ConnectionExt as _;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+use x11rb::{CURRENT_TIME, NONE};
+
+pub type R<T> = Result<T, Box<dyn Error>>;
+
+/// Pseudo group index of hidden scratchpad windows.
+const SCRATCH: usize = usize::MAX;
+
+macro_rules! log {
+    ($($t:tt)*) => { eprintln!("spider: {}", format!($($t)*)) };
+}
+macro_rules! debug {
+    ($($t:tt)*) => { if std::env::var_os("SPIDER_DEBUG").is_some() { eprintln!("spider[debug]: {}", format!($($t)*)) } };
+}
+
+pub struct Client {
+    pub win: Window,
+    pub title: String,
+    pub class: String,
+    pub instance: String,
+    pub wtype: String,
+    pub group: usize,
+    pub floating: bool,
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub urgent: bool,
+    /// Geometry used when floating (X geometry: border outside).
+    pub float_geom: Rect,
+    geom: Option<(Rect, u32)>,
+    mapped: bool,
+    ignore_unmaps: u32,
+    accepts_input: bool,
+    take_focus: bool,
+    can_delete: bool,
+    scratch: Option<String>,
+    border_pixel: u32,
+}
+
+impl Client {
+    fn is_tiled(&self) -> bool {
+        !self.floating && !self.fullscreen && !self.minimized && !self.maximized
+    }
+}
+
+pub struct Group {
+    pub name: String,
+    pub label: String,
+    layouts: Vec<Box<dyn Layout>>,
+    layout: usize,
+    /// Windows in layout order.
+    pub windows: Vec<Window>,
+    pub focus: Option<Window>,
+    history: Vec<Window>,
+    pub screen: Option<usize>,
+    spawn: Vec<String>,
+    spawned: bool,
+}
+
+struct BarWin {
+    win: Window,
+    gc: Gcontext,
+    bar: Bar,
+    rect: Rect,
+    shaped: bool,
+}
+
+pub struct Screen {
+    pub geom: Rect,
+    pub group: usize,
+    prev_group: usize,
+    bar: Option<BarWin>,
+    bar_visible: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragKind {
+    Move,
+    Resize,
+}
+
+struct Drag {
+    win: Window,
+    kind: DragKind,
+    ptr: (i32, i32),
+    start: Rect,
+}
+
+pub struct Wm {
+    pub conn: RustConnection,
+    root: Window,
+    depth: u8,
+    atoms: Atoms,
+    pub cfg: Config,
+    config_path: Option<PathBuf>,
+    modkey: u16,
+    pub clients: HashMap<Window, Client>,
+    pub groups: Vec<Group>,
+    pub screens: Vec<Screen>,
+    pub current_screen: usize,
+    keymap: KeyMap,
+    keybinds: HashMap<(u16, u32), Cmd>,
+    mode: Option<String>,
+    mode_binds: HashMap<(u16, u32), Cmd>,
+    mousebinds: Vec<(u16, u8, String)>,
+    pub popups: PopupManager,
+    drag: Option<Drag>,
+    docks: HashMap<Window, [u32; 4]>,
+    float_stack: Vec<Window>,
+    pending_scratch: Vec<String>,
+    x_focus: Option<Window>,
+    check_win: Window,
+    last_enter: (i16, i16),
+    bars_dirty: bool,
+    pub running: bool,
+    pub restart: bool,
+    ipc: Option<Ipc>,
+    startup_error: Option<String>,
+}
+
+impl Wm {
+    // ------------------------------------------------------------------
+    // Setup
+    // ------------------------------------------------------------------
+
+    pub fn new(cfg: Config, config_path: Option<PathBuf>, config_error: Option<String>) -> R<Wm> {
+        let (conn, screen_num) = RustConnection::connect(None)?;
+        let setup_screen = conn.setup().roots[screen_num].clone();
+        let root = setup_screen.root;
+
+        // Become the window manager (fails if another one runs).
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT
+            | EventMask::SUBSTRUCTURE_NOTIFY
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE
+            | EventMask::POINTER_MOTION
+            | EventMask::ENTER_WINDOW
+            | EventMask::BUTTON_PRESS;
+        if conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(mask))?.check().is_err() {
+            return Err("another window manager is already running".into());
+        }
+        let atoms = Atoms::new(&conn)?.reply()?;
+        let modkey = keys::modmask(&cfg.general.modkey).unwrap_or(keys::MOD4);
+        let popups = PopupManager::new(&conn, screen_num);
+
+        let check_win = conn.generate_id()?;
+        conn.create_window(0, check_win, root, -1, -1, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?;
+
+        let mut wm = Wm {
+            conn,
+            root,
+            depth: setup_screen.root_depth,
+            atoms,
+            cfg,
+            config_path,
+            modkey,
+            clients: HashMap::new(),
+            groups: Vec::new(),
+            screens: Vec::new(),
+            current_screen: 0,
+            keymap: KeyMap::default(),
+            keybinds: HashMap::new(),
+            mode: None,
+            mode_binds: HashMap::new(),
+            mousebinds: Vec::new(),
+            popups,
+            drag: None,
+            docks: HashMap::new(),
+            float_stack: Vec::new(),
+            pending_scratch: Vec::new(),
+            x_focus: None,
+            check_win,
+            last_enter: (-1, -1),
+            bars_dirty: true,
+            running: true,
+            restart: false,
+            ipc: None,
+            startup_error: config_error,
+        };
+        wm.popups.theme = wm.cfg.theme.clone();
+        wm.setup_ewmh()?;
+        wm.set_cursor()?;
+        wm.build_groups(None);
+        wm.detect_screens()?;
+        wm.load_keymap()?;
+        wm.grab_bindings()?;
+        wm.create_bars()?;
+        if wm.conn.extension_information(randr::X11_EXTENSION_NAME)?.is_some() {
+            let _ = wm.conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
+        }
+        wm.scan_existing()?;
+        match Ipc::bind() {
+            Ok(i) => wm.ipc = Some(i),
+            Err(e) => log!("IPC disabled: {e}"),
+        }
+        wm.refresh()?;
+        Ok(wm)
+    }
+
+    fn setup_ewmh(&mut self) -> R<()> {
+        let a = &self.atoms;
+        let supported = [
+            a._NET_SUPPORTED, a._NET_SUPPORTING_WM_CHECK, a._NET_WM_NAME, a._NET_CLIENT_LIST, a._NET_ACTIVE_WINDOW,
+            a._NET_CURRENT_DESKTOP, a._NET_NUMBER_OF_DESKTOPS, a._NET_DESKTOP_NAMES, a._NET_WM_DESKTOP,
+            a._NET_CLOSE_WINDOW, a._NET_WM_STATE, a._NET_WM_STATE_FULLSCREEN, a._NET_WM_STATE_DEMANDS_ATTENTION,
+            a._NET_WM_STATE_HIDDEN, a._NET_WM_WINDOW_TYPE, a._NET_WM_STRUT, a._NET_WM_STRUT_PARTIAL,
+        ];
+        let c = &self.conn;
+        c.change_property32(PropMode::REPLACE, self.root, a._NET_SUPPORTED, AtomEnum::ATOM, &supported)?;
+        for w in [self.root, self.check_win] {
+            c.change_property32(PropMode::REPLACE, w, a._NET_SUPPORTING_WM_CHECK, AtomEnum::WINDOW, &[self.check_win])?;
+        }
+        c.change_property8(PropMode::REPLACE, self.check_win, a._NET_WM_NAME, a.UTF8_STRING, self.cfg.general.wmname.as_bytes())?;
+        Ok(())
+    }
+
+    fn set_cursor(&self) -> R<()> {
+        let font = self.conn.generate_id()?;
+        self.conn.open_font(font, b"cursor")?;
+        let cursor = self.conn.generate_id()?;
+        // 68 = XC_left_ptr
+        self.conn.create_glyph_cursor(cursor, font, font, 68, 69, 0, 0, 0, 0xffff, 0xffff, 0xffff)?;
+        self.conn.change_window_attributes(self.root, &ChangeWindowAttributesAux::new().cursor(cursor))?;
+        self.conn.close_font(font)?;
+        Ok(())
+    }
+
+    fn build_groups(&mut self, old: Option<Vec<Group>>) {
+        let margin = self.cfg.general.margin;
+        let layouts: Vec<Box<dyn Layout>> =
+            self.cfg.layouts.iter().filter_map(|l| layout::from_spec(l, margin)).collect();
+        let mut groups: Vec<Group> = self
+            .cfg
+            .groups
+            .iter()
+            .map(|g| Group {
+                name: g.name.clone(),
+                label: g.label.clone().unwrap_or_else(|| g.name.clone()),
+                layouts: layouts.iter().map(|l| l.clone_box()).collect(),
+                layout: g
+                    .layout
+                    .as_ref()
+                    .and_then(|n| layouts.iter().position(|l| l.name() == layout::from_spec(&crate::config::LayoutSpec { name: n.clone(), ..Default::default() }, 0).map(|x| x.name()).unwrap_or("")))
+                    .unwrap_or(0),
+                windows: Vec::new(),
+                focus: None,
+                history: Vec::new(),
+                screen: None,
+                spawn: g.spawn.clone(),
+                spawned: false,
+            })
+            .collect();
+        if groups.is_empty() {
+            groups.push(Group {
+                name: "1".into(),
+                label: "1".into(),
+                layouts,
+                layout: 0,
+                windows: vec![],
+                focus: None,
+                history: vec![],
+                screen: None,
+                spawn: vec![],
+                spawned: false,
+            });
+        }
+        // Carry windows over on reload.
+        if let Some(old) = old {
+            for og in old {
+                let ni = groups.iter().position(|g| g.name == og.name).unwrap_or(0);
+                for w in og.windows {
+                    groups[ni].windows.push(w);
+                    if let Some(c) = self.clients.get_mut(&w) {
+                        c.group = ni;
+                    }
+                }
+                if groups[ni].focus.is_none() {
+                    groups[ni].focus = og.focus;
+                }
+                groups[ni].history.extend(og.history);
+                groups[ni].spawned |= og.spawned;
+            }
+        }
+        self.groups = groups;
+    }
+
+    fn detect_screens(&mut self) -> R<()> {
+        let mut rects: Vec<Rect> = Vec::new();
+        if self.conn.extension_information(randr::X11_EXTENSION_NAME)?.is_some() {
+            if let Ok(m) = self.conn.randr_get_monitors(self.root, true)?.reply() {
+                rects = m.monitors.iter().map(|m| Rect::new(m.x as i32, m.y as i32, m.width as u32, m.height as u32)).collect();
+            }
+        }
+        // Some setups (Xinerama, nested servers, TwinView) report a single
+        // RandR monitor: trust whichever source sees more screens.
+        if self.conn.extension_information(x11rb::protocol::xinerama::X11_EXTENSION_NAME)?.is_some() {
+            if let Ok(s) = self.conn.xinerama_query_screens()?.reply() {
+                let xin: Vec<Rect> =
+                    s.screen_info.iter().map(|s| Rect::new(s.x_org as i32, s.y_org as i32, s.width as u32, s.height as u32)).collect();
+                if xin.len() > rects.len() {
+                    rects = xin;
+                }
+            }
+        }
+        if rects.is_empty() {
+            let s = &self.conn.setup().roots[0];
+            rects.push(Rect::new(0, 0, s.width_in_pixels as u32, s.height_in_pixels as u32));
+        }
+        rects.dedup();
+        rects.sort_by_key(|r| (r.x, r.y));
+        // Keep existing screen -> group assignments where possible.
+        let old: Vec<usize> = self.screens.iter().map(|s| s.group).collect();
+        for s in self.screens.iter_mut() {
+            if let Some(b) = s.bar.take() {
+                let _ = self.conn.destroy_window(b.win);
+            }
+        }
+        for g in self.groups.iter_mut() {
+            g.screen = None;
+        }
+        self.screens.clear();
+        for (i, r) in rects.into_iter().enumerate() {
+            let preferred = self.cfg.groups.iter().position(|g| g.screen == Some(i));
+            let mut gi = old.get(i).copied().or(preferred).unwrap_or(i);
+            if gi >= self.groups.len() || self.groups[gi].screen.is_some() {
+                gi = (0..self.groups.len()).find(|&g| self.groups[g].screen.is_none()).unwrap_or(0);
+            }
+            self.groups[gi].screen = Some(i);
+            self.screens.push(Screen { geom: r, group: gi, prev_group: gi, bar: None, bar_visible: true });
+        }
+        self.current_screen = self.current_screen.min(self.screens.len() - 1);
+        log!("{} screen(s): {:?}", self.screens.len(), self.screens.iter().map(|s| s.geom).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    fn load_keymap(&mut self) -> R<()> {
+        let s = self.conn.setup();
+        let (min, max) = (s.min_keycode, s.max_keycode);
+        let r = self.conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
+        self.keymap = KeyMap { min, per: r.keysyms_per_keycode as usize, syms: r.keysyms };
+        Ok(())
+    }
+
+    fn grab_bindings(&mut self) -> R<()> {
+        self.conn.ungrab_key(Grab::ANY, self.root, ModMask::ANY)?;
+        self.conn.ungrab_button(ButtonIndex::ANY, self.root, ModMask::ANY)?;
+        self.keybinds.clear();
+        for k in &self.cfg.keys {
+            let (Ok((mods, sym)), Ok(cmd)) = (keys::parse_binding(&k.keys, self.modkey), Cmd::parse(&k.command)) else {
+                continue;
+            };
+            self.keybinds.insert((mods, sym), cmd);
+            for code in self.keymap.keycodes(sym) {
+                for extra in keys::IGNORED {
+                    self.conn.grab_key(true, self.root, keys::to_modmask(mods | extra), code, GrabMode::ASYNC, GrabMode::ASYNC)?;
+                }
+            }
+        }
+        self.mousebinds.clear();
+        for m in &self.cfg.mouse {
+            if let Ok((mods, b)) = keys::parse_button(&m.button, self.modkey) {
+                self.mousebinds.push((mods, b, m.action.clone()));
+                for extra in keys::IGNORED {
+                    self.conn.grab_button(
+                        false,
+                        self.root,
+                        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON_MOTION,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                        NONE,
+                        NONE,
+                        ButtonIndex::from(b),
+                        keys::to_modmask(mods | extra),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_bars(&mut self) -> R<()> {
+        let Some(bcfg) = self.cfg.bar.clone() else { return Ok(()) };
+        for si in 0..self.screens.len() {
+            if !bcfg.screens.is_empty() && !bcfg.screens.contains(&si) {
+                continue;
+            }
+            let st = bcfg.style.clone();
+            let g = self.screens[si].geom;
+            let [mt, mr, mb, ml] = st.margin;
+            let w = (g.w as i32 - ml - mr).max(1) as u32;
+            let y = match st.position {
+                BarPosition::Top => g.y + mt,
+                BarPosition::Bottom => g.bottom() - st.height as i32 - mb,
+            };
+            let rect = Rect::new(g.x + ml, y, w, st.height);
+            let win = self.conn.generate_id()?;
+            let bg = st.background.unwrap_or(self.cfg.theme.bg);
+            self.conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win,
+                self.root,
+                rect.x as i16,
+                rect.y as i16,
+                rect.w as u16,
+                rect.h as u16,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new()
+                    .override_redirect(1)
+                    .background_pixel(bg.pixel())
+                    .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
+            )?;
+            self.conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"spider-bar\0spider-bar\0")?;
+            self.conn.change_property32(PropMode::REPLACE, win, self.atoms._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, &[self.atoms._NET_WM_WINDOW_TYPE_DOCK])?;
+            let gc = self.conn.generate_id()?;
+            self.conn.create_gc(gc, win, &CreateGCAux::new())?;
+            let bar = Bar::new(st, self.cfg.theme.clone(), self.cfg.build_widgets(si));
+            if self.screens[si].bar_visible {
+                self.conn.map_window(win)?;
+            }
+            self.screens[si].bar = Some(BarWin { win, gc, bar, rect, shaped: false });
+        }
+        self.bars_dirty = true;
+        Ok(())
+    }
+
+    fn destroy_bars(&mut self) -> R<()> {
+        for s in self.screens.iter_mut() {
+            if let Some(b) = s.bar.take() {
+                self.conn.free_gc(b.gc)?;
+                self.conn.destroy_window(b.win)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Manages windows that existed before Spider started (or a restart).
+    fn scan_existing(&mut self) -> R<()> {
+        let tree = self.conn.query_tree(self.root)?.reply()?;
+        for w in tree.children {
+            if w == self.check_win || self.is_bar(w) {
+                continue;
+            }
+            let Ok(attr) = self.conn.get_window_attributes(w)?.reply() else { continue };
+            // Hidden windows of a previous Spider (or another WM) are Iconic.
+            let iconic = xutil::prop_u32s(&self.conn, w, self.atoms.WM_STATE).first() == Some(&3);
+            if attr.override_redirect || (attr.map_state != MapState::VIEWABLE && !iconic) {
+                continue;
+            }
+            self.manage(w, true)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Main loop
+    // ------------------------------------------------------------------
+
+    pub fn run(&mut self) -> R<()> {
+        for cmd in self.cfg.autostart.clone() {
+            spawn(&cmd);
+        }
+        if let Some(e) = self.startup_error.take() {
+            self.notify("Spider: configuration error", &e, Urgency::Critical)?;
+        }
+        let xfd = self.conn.stream().as_raw_fd();
+        let tick = Duration::from_millis(500);
+        let mut last_tick = Instant::now() - tick;
+        install_signal_handlers();
+        while self.running {
+            if TERMINATE.load(std::sync::atomic::Ordering::Relaxed) {
+                log!("signal received, exiting");
+                break;
+            }
+            self.conn.flush()?;
+            let mut timeout = tick.saturating_sub(last_tick.elapsed());
+            if let Some(d) = self.popups.next_deadline() {
+                timeout = timeout.min(d.saturating_duration_since(Instant::now()));
+            }
+            let mut fds = vec![libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 }];
+            if let Some(ipc) = &self.ipc {
+                fds.push(libc::pollfd { fd: ipc.fd(), events: libc::POLLIN, revents: 0 });
+            }
+            unsafe {
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis() as i32 + 1);
+            }
+            while let Some(ev) = self.conn.poll_for_event()? {
+                if let Err(e) = self.handle_event(ev) {
+                    debug!("event error: {e}");
+                }
+            }
+            if fds.len() > 1 && fds[1].revents & libc::POLLIN != 0 {
+                self.handle_ipc();
+            }
+            for ev in self.popups.tick(&self.conn) {
+                self.popup_event(ev)?;
+            }
+            if last_tick.elapsed() >= tick {
+                last_tick = Instant::now();
+                self.draw_bars(false)?;
+            } else if self.bars_dirty {
+                self.draw_bars(true)?;
+            }
+        }
+        self.shutdown()?;
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> R<()> {
+        // Leave every window mapped so the next WM (or a restart) finds them.
+        let wins: Vec<Window> = self.clients.keys().copied().collect();
+        for w in wins {
+            self.conn.map_window(w)?;
+            self.conn.change_window_attributes(w, &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT))?;
+        }
+        self.popups.close_all(&self.conn).ok();
+        self.destroy_bars()?;
+        self.conn.destroy_window(self.check_win)?;
+        self.conn.set_input_focus(InputFocus::POINTER_ROOT, x11rb::protocol::xproto::InputFocus::POINTER_ROOT, CURRENT_TIME)?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    fn handle_event(&mut self, ev: Event) -> R<()> {
+        if let Some(evs) = self.popups.handle_event(&self.conn, &ev) {
+            for e in evs {
+                self.popup_event(e)?;
+            }
+            return Ok(());
+        }
+        match ev {
+            Event::MapRequest(e) => self.on_map_request(e.window)?,
+            Event::ConfigureRequest(e) => self.on_configure_request(e)?,
+            Event::UnmapNotify(e) => {
+                if let Some(c) = self.clients.get_mut(&e.window) {
+                    if c.ignore_unmaps > 0 {
+                        c.ignore_unmaps -= 1;
+                    } else {
+                        self.unmanage(e.window, false)?;
+                    }
+                }
+            }
+            Event::DestroyNotify(e) => {
+                if self.clients.contains_key(&e.window) {
+                    self.unmanage(e.window, true)?;
+                } else if self.docks.remove(&e.window).is_some() {
+                    self.refresh()?;
+                }
+            }
+            Event::EnterNotify(e) => self.on_enter(e)?,
+            Event::MotionNotify(e) => self.on_motion(e)?,
+            Event::ButtonPress(e) => self.on_button_press(e)?,
+            Event::ButtonRelease(_) => {
+                if let Some(d) = self.drag.take() {
+                    self.finish_drag(d.win)?;
+                }
+            }
+            Event::KeyPress(e) => self.on_key(e)?,
+            Event::MappingNotify(_) => {
+                self.load_keymap()?;
+                self.grab_bindings()?;
+            }
+            Event::PropertyNotify(e) => self.on_property(e)?,
+            Event::ClientMessage(e) => self.on_client_message(e)?,
+            Event::Expose(e) if e.count == 0 => {
+                if let Some(si) = self.screens.iter().position(|s| s.bar.as_ref().is_some_and(|b| b.win == e.window)) {
+                    self.blit_bar(si)?;
+                }
+            }
+            Event::RandrScreenChangeNotify(_) => {
+                self.destroy_bars()?;
+                self.detect_screens()?;
+                self.create_bars()?;
+                self.refresh()?;
+            }
+            Event::Error(e) => debug!("X error: {e:?}"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Managing windows
+    // ------------------------------------------------------------------
+
+    fn is_bar(&self, w: Window) -> bool {
+        self.screens.iter().any(|s| s.bar.as_ref().is_some_and(|b| b.win == w))
+    }
+
+    fn on_map_request(&mut self, w: Window) -> R<()> {
+        if let Some(c) = self.clients.get_mut(&w) {
+            // A minimized/hidden client asked to be shown again.
+            c.minimized = false;
+            let g = c.group;
+            if g != SCRATCH {
+                self.groups[g].focus = Some(w);
+            }
+            return self.refresh();
+        }
+        self.manage(w, false)
+    }
+
+    fn manage(&mut self, w: Window, startup: bool) -> R<()> {
+        let attr = self.conn.get_window_attributes(w)?.reply()?;
+        if attr.override_redirect {
+            return Ok(());
+        }
+        let a = &self.atoms;
+        let wtype = xutil::window_type(&self.conn, a, w);
+        if wtype == "dock" || wtype == "desktop" {
+            // External bars and desktop windows are not tiled.
+            self.conn.map_window(w)?;
+            if wtype == "desktop" {
+                self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::BELOW))?;
+            } else {
+                self.docks.insert(w, xutil::strut(&self.conn, a, w).unwrap_or([0; 4]));
+                self.conn.change_window_attributes(w, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY))?;
+            }
+            return self.refresh();
+        }
+        let geo = self.conn.get_geometry(w)?.reply()?;
+        let title = xutil::title(&self.conn, a, w);
+        let (instance, class) = xutil::class(&self.conn, w);
+        let (urgent, accepts_input) = xutil::wm_hints(&self.conn, w);
+        let (can_delete, take_focus) = xutil::protocols(&self.conn, a, w);
+        let transient = xutil::transient_for(&self.conn, w);
+        let state = xutil::prop_u32s(&self.conn, w, a._NET_WM_STATE);
+        let fullscreen = self.cfg.general.auto_fullscreen && state.contains(&a._NET_WM_STATE_FULLSCREEN);
+        let mut floating = matches!(wtype, "dialog" | "utility" | "splash" | "toolbar" | "menu" | "notification")
+            || transient.is_some()
+            || xutil::fixed_size(&self.conn, w);
+
+        // Target group: rules > group matches > parent > restart hint > current.
+        let mut group = self.screens[self.current_screen].group;
+        if let Some(p) = transient.and_then(|t| self.clients.get(&t)) {
+            if p.group != SCRATCH {
+                group = p.group;
+            }
+        }
+        if startup {
+            if let Some(&d) = xutil::prop_u32s(&self.conn, w, a._NET_WM_DESKTOP).first() {
+                if (d as usize) < self.groups.len() {
+                    group = d as usize;
+                }
+            }
+        }
+        for (gi, g) in self.cfg.groups.iter().enumerate() {
+            if g.matches.iter().any(|m| m.matches(&class, &instance, &title, wtype)) && gi < self.groups.len() {
+                group = gi;
+            }
+        }
+        let mut float_geom = Rect::new(geo.x as i32, geo.y as i32, geo.width.max(50) as u32, geo.height.max(50) as u32);
+        let mut center = floating && (geo.x == 0 && geo.y == 0);
+        let mut fullscreen = fullscreen;
+        for r in &self.cfg.rules {
+            if !r.matcher.matches(&class, &instance, &title, wtype) {
+                continue;
+            }
+            if let Some(f) = r.floating {
+                floating = f;
+            }
+            if let Some(f) = r.fullscreen {
+                fullscreen = f;
+            }
+            if let Some(gn) = &r.group {
+                if let Some(gi) = self.groups.iter().position(|g| &g.name == gn) {
+                    group = gi;
+                }
+            }
+            if let Some([sw, sh]) = r.size {
+                float_geom.w = sw;
+                float_geom.h = sh;
+            }
+            if r.center == Some(true) {
+                center = true;
+            }
+        }
+        // Scratchpad?
+        let scratch = self
+            .pending_scratch
+            .iter()
+            .position(|n| {
+                self.cfg.scratchpads.iter().any(|s| &s.name == n && (s.class.eq_ignore_ascii_case(&class) || s.class.eq_ignore_ascii_case(&instance)))
+            })
+            .map(|i| self.pending_scratch.remove(i));
+
+        let screen_geom = self.groups[group].screen.map(|s| self.screens[s].geom).unwrap_or(self.screens[self.current_screen].geom);
+        if center || float_geom.intersection_area(&screen_geom) == 0 {
+            let c = screen_geom.centered(float_geom.w.min(screen_geom.w), float_geom.h.min(screen_geom.h));
+            float_geom.x = c.x;
+            float_geom.y = c.y;
+        }
+
+        self.conn.change_window_attributes(
+            w,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE),
+        )?;
+        // Click-to-focus: synchronous grab, replayed to the client.
+        self.conn.grab_button(false, w, EventMask::BUTTON_PRESS, GrabMode::SYNC, GrabMode::ASYNC, NONE, NONE, ButtonIndex::ANY, ModMask::ANY)?;
+
+        let client = Client {
+            win: w,
+            title,
+            class,
+            instance,
+            wtype: wtype.into(),
+            group,
+            floating,
+            fullscreen,
+            maximized: false,
+            minimized: false,
+            urgent,
+            float_geom,
+            geom: None,
+            mapped: false,
+            ignore_unmaps: 0,
+            accepts_input,
+            take_focus,
+            can_delete,
+            scratch: None,
+            border_pixel: 0,
+        };
+        debug!("manage {w:#x} '{}' class={} group={} floating={floating}", client.title, client.class, self.groups[group].name);
+        self.clients.insert(w, client);
+        if attr.map_state == MapState::VIEWABLE {
+            // Already mapped before we started.
+            if let Some(c) = self.clients.get_mut(&w) {
+                c.mapped = true;
+            }
+        }
+        self.float_stack.push(w);
+        if let Some(name) = scratch {
+            self.clients.get_mut(&w).unwrap().scratch = Some(name);
+            self.show_scratch(w)?;
+            return self.refresh();
+        }
+        // Insert after the focused window (MonadTall style).
+        let g = &mut self.groups[group];
+        let pos = g.focus.and_then(|f| g.windows.iter().position(|&x| x == f)).map(|p| p + 1).unwrap_or(g.windows.len());
+        g.windows.insert(pos, w);
+        self.set_desktop_prop(w, group)?;
+        if self.groups[group].screen.is_some() {
+            self.focus_window(w);
+        } else {
+            let g = &mut self.groups[group];
+            g.focus.get_or_insert(w);
+            if urgent {
+                self.bars_dirty = true;
+            }
+        }
+        self.refresh()
+    }
+
+    fn unmanage(&mut self, w: Window, destroyed: bool) -> R<()> {
+        let Some(c) = self.clients.remove(&w) else { return Ok(()) };
+        debug!("unmanage {w:#x} '{}'", c.title);
+        if !destroyed {
+            let _ = self.conn.change_property32(PropMode::REPLACE, w, self.atoms.WM_STATE, self.atoms.WM_STATE, &[0, 0]);
+            let _ = self.conn.ungrab_button(ButtonIndex::ANY, w, ModMask::ANY);
+        }
+        self.float_stack.retain(|&x| x != w);
+        if self.x_focus == Some(w) {
+            self.x_focus = None;
+        }
+        if let Some(d) = &self.drag {
+            if d.win == w {
+                self.drag = None;
+            }
+        }
+        if c.group != SCRATCH {
+            self.remove_from_group(w, c.group);
+        }
+        self.refresh()
+    }
+
+    fn remove_from_group(&mut self, w: Window, gi: usize) {
+        let g = &mut self.groups[gi];
+        let idx = g.windows.iter().position(|&x| x == w);
+        g.windows.retain(|&x| x != w);
+        g.history.retain(|&x| x != w);
+        if g.focus == Some(w) {
+            // Last focused window, else the neighbour in layout order.
+            g.focus = g.history.last().copied().or_else(|| {
+                idx.and_then(|i| g.windows.get(i.saturating_sub(1)).or(g.windows.first()).copied())
+            });
+        }
+    }
+
+    fn add_to_group(&mut self, w: Window, gi: usize) {
+        if let Some(c) = self.clients.get_mut(&w) {
+            c.group = gi;
+        }
+        let g = &mut self.groups[gi];
+        if !g.windows.contains(&w) {
+            g.windows.push(w);
+        }
+        let _ = self.set_desktop_prop(w, gi);
+    }
+
+    fn set_desktop_prop(&self, w: Window, gi: usize) -> R<()> {
+        self.conn.change_property32(PropMode::REPLACE, w, self.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, &[gi as u32])?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Pushing the model to X
+    // ------------------------------------------------------------------
+
+    /// Applies layout, visibility, stacking and focus for every screen.
+    pub fn refresh(&mut self) -> R<()> {
+        // Hide windows of invisible groups and hidden scratchpads.
+        let hidden: Vec<Window> = self
+            .clients
+            .values()
+            .filter(|c| c.group == SCRATCH || self.groups[c.group].screen.is_none() || c.minimized)
+            .map(|c| c.win)
+            .collect();
+        for w in hidden {
+            self.hide(w)?;
+        }
+        for si in 0..self.screens.len() {
+            self.layout_screen(si)?;
+        }
+        self.popups.raise_all(&self.conn)?;
+        self.sync_focus()?;
+        self.update_ewmh()?;
+        self.bars_dirty = true;
+        Ok(())
+    }
+
+    pub fn usable_area(&self, si: usize) -> Rect {
+        let s = &self.screens[si];
+        let g = s.geom;
+        let (mut t, mut r, mut b, mut l) = (0i32, 0i32, 0i32, 0i32);
+        if let (Some(bw), true) = (&s.bar, s.bar_visible) {
+            let res = bw.bar.style.reserved() as i32;
+            match bw.bar.style.position {
+                BarPosition::Top => t += res,
+                BarPosition::Bottom => b += res,
+            }
+        }
+        let root = &self.conn.setup().roots[0];
+        let (rw, rh) = (root.width_in_pixels as i32, root.height_in_pixels as i32);
+        for st in self.docks.values() {
+            let [sl, sr, stt, sb] = st.map(|v| v as i32);
+            if stt > g.y {
+                t = t.max(stt - g.y);
+            }
+            if sb > rh - g.bottom() {
+                b = b.max(sb - (rh - g.bottom()));
+            }
+            if sl > g.x {
+                l = l.max(sl - g.x);
+            }
+            if sr > rw - g.right() {
+                r = r.max(sr - (rw - g.right()));
+            }
+        }
+        g.shrink_sides(t, r, b, l)
+    }
+
+    fn layout_screen(&mut self, si: usize) -> R<()> {
+        let gi = self.screens[si].group;
+        let area = self.usable_area(si);
+        let full = self.screens[si].geom;
+        let bw = self.cfg.general.border_width;
+        let wins = self.groups[gi].windows.clone();
+        let focus = self.groups[gi].focus;
+        let tiled: Vec<Window> = wins.iter().copied().filter(|w| self.clients.get(w).is_some_and(|c| c.is_tiled())).collect();
+        let fidx = focus.and_then(|f| tiled.iter().position(|&w| w == f)).unwrap_or(0);
+        let g = &self.groups[gi];
+        let lay = &g.layouts[g.layout];
+        let smart = self.cfg.general.smart_gaps && tiled.len() == 1;
+        let arr = lay.arrange(tiled.len(), if smart { area.shrink(-lay.margin()) } else { area }, fidx);
+        for (i, &w) in tiled.iter().enumerate() {
+            if arr.floating {
+                let fg = self.clients[&w].float_geom;
+                self.configure(w, fg, bw)?;
+            } else {
+                let r = arr.rects[i];
+                let b = if smart { 0 } else { bw };
+                let inner = Rect::new(r.x, r.y, (r.w as i32 - 2 * b as i32).max(1) as u32, (r.h as i32 - 2 * b as i32).max(1) as u32);
+                self.configure(w, inner, b)?;
+            }
+        }
+        // Floating, maximized and fullscreen windows.
+        for &w in &wins {
+            let c = &self.clients[&w];
+            if c.minimized || c.is_tiled() {
+                continue;
+            }
+            let (geom, b) = if c.fullscreen {
+                (full, 0)
+            } else if c.maximized {
+                (Rect::new(area.x, area.y, area.w - 2 * bw, area.h - 2 * bw), bw)
+            } else {
+                (c.float_geom, bw)
+            };
+            self.configure(w, geom, b)?;
+        }
+        // Stacking: tiled (focused on top for Max) < floating < maximized < fullscreen.
+        if arr.only_focused {
+            if let Some(f) = focus.filter(|f| tiled.contains(f)) {
+                self.raise(f)?;
+            }
+        }
+        let order: Vec<Window> = self.float_stack.iter().copied().filter(|w| wins.contains(w)).collect();
+        for pass in 0..3 {
+            for &w in &order {
+                let c = &self.clients[&w];
+                if c.minimized {
+                    continue;
+                }
+                let lvl = if c.fullscreen { 2 } else if c.maximized { 1 } else if !c.is_tiled() || arr.floating { 0 } else { 9 };
+                if lvl == pass {
+                    self.raise(w)?;
+                }
+            }
+        }
+        // The bar stays above floating windows, but below fullscreen ones.
+        let has_fullscreen = wins.iter().any(|w| self.clients[w].fullscreen && !self.clients[w].minimized);
+        if let (Some(b), false) = (&self.screens[si].bar, has_fullscreen) {
+            self.conn.configure_window(b.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+        }
+        for &w in &wins {
+            if !self.clients[&w].minimized {
+                self.show(w)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn configure(&mut self, w: Window, r: Rect, border: u32) -> R<()> {
+        let Some(c) = self.clients.get_mut(&w) else { return Ok(()) };
+        if c.geom == Some((r, border)) {
+            return Ok(());
+        }
+        c.geom = Some((r, border));
+        self.conn.configure_window(
+            w,
+            &ConfigureWindowAux::new().x(r.x).y(r.y).width(r.w.max(1)).height(r.h.max(1)).border_width(border),
+        )?;
+        Ok(())
+    }
+
+    fn raise(&self, w: Window) -> R<()> {
+        self.conn.configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+        Ok(())
+    }
+
+    fn show(&mut self, w: Window) -> R<()> {
+        let c = self.clients.get_mut(&w).unwrap();
+        if !c.mapped {
+            c.mapped = true;
+            self.conn.map_window(w)?;
+            self.conn.change_property32(PropMode::REPLACE, w, self.atoms.WM_STATE, self.atoms.WM_STATE, &[1, 0])?;
+        }
+        Ok(())
+    }
+
+    fn hide(&mut self, w: Window) -> R<()> {
+        let c = self.clients.get_mut(&w).unwrap();
+        if c.mapped || c.geom.is_none() {
+            if c.mapped {
+                c.ignore_unmaps += 1;
+                self.conn.unmap_window(w)?;
+            }
+            c.mapped = false;
+            // Iconic: lets a restarted Spider find hidden windows again.
+            c.geom = Some((Rect::default(), u32::MAX));
+            self.conn.change_property32(PropMode::REPLACE, w, self.atoms.WM_STATE, self.atoms.WM_STATE, &[3, 0])?;
+        }
+        Ok(())
+    }
+
+    /// The window that should have the input focus.
+    pub fn focused(&self) -> Option<Window> {
+        let g = &self.groups[self.screens[self.current_screen].group];
+        g.focus.filter(|f| self.clients.get(f).is_some_and(|c| !c.minimized && c.group != SCRATCH))
+    }
+
+    fn sync_focus(&mut self) -> R<()> {
+        // Repair dangling focus in every visible group.
+        for si in 0..self.screens.len() {
+            let gi = self.screens[si].group;
+            let ok = self.groups[gi].focus.is_some_and(|f| self.clients.get(&f).is_some_and(|c| !c.minimized && c.group == gi));
+            if !ok {
+                let g = &self.groups[gi];
+                let cand = g
+                    .history
+                    .iter()
+                    .rev()
+                    .chain(g.windows.iter())
+                    .copied()
+                    .find(|w| self.clients.get(w).is_some_and(|c| !c.minimized));
+                self.groups[gi].focus = cand;
+            }
+        }
+        let want = self.focused();
+        if want != self.x_focus {
+            let old = self.x_focus;
+            self.x_focus = want;
+            match want {
+                Some(w) => {
+                    let c = &self.clients[&w];
+                    if c.accepts_input {
+                        self.conn.set_input_focus(InputFocus::POINTER_ROOT, w, CURRENT_TIME)?;
+                    }
+                    if c.take_focus {
+                        self.send_protocol(w, self.atoms.WM_TAKE_FOCUS)?;
+                    }
+                    self.conn.change_property32(PropMode::REPLACE, self.root, self.atoms._NET_ACTIVE_WINDOW, AtomEnum::WINDOW, &[w])?;
+                    if let Some(c) = self.clients.get_mut(&w) {
+                        c.urgent = false;
+                    }
+                }
+                None => {
+                    self.conn.set_input_focus(InputFocus::POINTER_ROOT, self.check_win, CURRENT_TIME)?;
+                    self.conn.change_property32(PropMode::REPLACE, self.root, self.atoms._NET_ACTIVE_WINDOW, AtomEnum::WINDOW, &[NONE])?;
+                }
+            }
+            if let Some(o) = old {
+                self.update_border(o)?;
+            }
+        }
+        let all: Vec<Window> = self.clients.keys().copied().collect();
+        for w in all {
+            self.update_border(w)?;
+        }
+        Ok(())
+    }
+
+    fn update_border(&mut self, w: Window) -> R<()> {
+        let focused = self.x_focus == Some(w);
+        let g = &self.cfg.general;
+        let Some(c) = self.clients.get_mut(&w) else { return Ok(()) };
+        let color = if c.urgent {
+            g.border_urgent
+        } else if focused {
+            g.border_focus
+        } else if c.floating {
+            g.border_floating.unwrap_or(g.border_normal)
+        } else {
+            g.border_normal
+        };
+        let px = color.pixel() | 0xff00_0000;
+        if c.border_pixel != px {
+            c.border_pixel = px;
+            self.conn.change_window_attributes(w, &ChangeWindowAttributesAux::new().border_pixel(px))?;
+        }
+        Ok(())
+    }
+
+    fn update_ewmh(&self) -> R<()> {
+        let a = &self.atoms;
+        let mut list: Vec<Window> = self.clients.keys().copied().collect();
+        list.sort();
+        self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_CLIENT_LIST, AtomEnum::WINDOW, &list)?;
+        self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_NUMBER_OF_DESKTOPS, AtomEnum::CARDINAL, &[self.groups.len() as u32])?;
+        let cur = self.screens[self.current_screen].group as u32;
+        self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL, &[cur])?;
+        let names: Vec<u8> = self.groups.iter().flat_map(|g| g.name.bytes().chain(std::iter::once(0))).collect();
+        self.conn.change_property8(PropMode::REPLACE, self.root, a._NET_DESKTOP_NAMES, a.UTF8_STRING, &names)?;
+        Ok(())
+    }
+
+    fn send_protocol(&self, w: Window, proto: Atom) -> R<()> {
+        let ev = ClientMessageEvent::new(32, w, self.atoms.WM_PROTOCOLS, [proto, CURRENT_TIME, 0, 0, 0]);
+        self.conn.send_event(false, w, EventMask::NO_EVENT, ev)?;
+        Ok(())
+    }
+
+    fn warp_to(&self, w: Window) -> R<()> {
+        if let Some((r, _)) = self.clients.get(&w).and_then(|c| c.geom) {
+            self.conn.warp_pointer(NONE, w, 0, 0, 0, 0, (r.w / 2) as i16, (r.h / 2) as i16)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Bars
+    // ------------------------------------------------------------------
+
+    pub fn wm_state(&self, si: usize) -> WmState {
+        let gi = self.screens[si].group;
+        let g = &self.groups[gi];
+        WmState {
+            groups: self
+                .groups
+                .iter()
+                .map(|g| GroupInfo {
+                    name: g.name.clone(),
+                    label: g.label.clone(),
+                    windows: g.windows.len(),
+                    urgent: g.windows.iter().any(|w| self.clients.get(w).is_some_and(|c| c.urgent)),
+                    screen: g.screen,
+                })
+                .collect(),
+            current_group: gi,
+            screen: si,
+            screen_count: self.screens.len(),
+            layout: g.layouts[g.layout].name().to_string(),
+            focused_title: g.focus.and_then(|f| self.clients.get(&f)).map(|c| c.title.clone()).unwrap_or_default(),
+            windows: g
+                .windows
+                .iter()
+                .filter_map(|w| self.clients.get(w))
+                .map(|c| WindowInfo {
+                    id: c.win,
+                    title: c.title.clone(),
+                    class: c.class.clone(),
+                    focused: g.focus == Some(c.win),
+                    floating: c.floating,
+                    urgent: c.urgent,
+                })
+                .collect(),
+            chord: self.mode.clone(),
+        }
+    }
+
+    fn draw_bars(&mut self, force: bool) -> R<()> {
+        let dirty = force || self.bars_dirty;
+        self.bars_dirty = false;
+        for si in 0..self.screens.len() {
+            if self.screens[si].bar.is_none() || !self.screens[si].bar_visible {
+                continue;
+            }
+            let state = self.wm_state(si);
+            let b = self.screens[si].bar.as_mut().unwrap();
+            let changed = b.bar.poll(&state);
+            if changed || dirty {
+                b.bar.render(b.rect.w, &state);
+                if !b.shaped {
+                    b.shaped = true;
+                    if b.bar.style.radius > 0.0 {
+                        shape_from_alpha(&self.conn, b.win, b.bar.canvas())?;
+                    }
+                }
+                self.blit_bar(si)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn blit_bar(&self, si: usize) -> R<()> {
+        if let Some(b) = &self.screens[si].bar {
+            put_canvas(&self.conn, b.win, b.gc, self.depth, b.bar.canvas(), 0, 0)?;
+        }
+        Ok(())
+    }
+
+    fn bar_click(&mut self, si: usize, x: i16, button: u8) -> R<()> {
+        let state = self.wm_state(si);
+        let b = self.screens[si].bar.as_mut().unwrap();
+        let rect = b.rect;
+        let Some((action, (sx, sw))) = b.bar.click(x as f32, button, &state) else { return Ok(()) };
+        self.current_screen = si;
+        match action {
+            WidgetAction::Spawn(c) => spawn(&c),
+            WidgetAction::Command(c) => self.run_str(&c),
+            WidgetAction::Popup(p) => {
+                let anchor = Rect::new(rect.x + sx as i32, rect.y, sw as u32, rect.h);
+                let area = self.screens[si].geom;
+                self.popups.toggle(&self.conn, *p, area, Some(anchor))?;
+            }
+        }
+        self.bars_dirty = true;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // X event handlers
+    // ------------------------------------------------------------------
+
+    fn on_configure_request(&mut self, e: ConfigureRequestEvent) -> R<()> {
+        let floating_layout = self.clients.get(&e.window).map(|c| {
+            let g = c.group;
+            g != SCRATCH && self.groups[g].layouts[self.groups[g].layout].name() == "floating"
+        });
+        if let Some(c) = self.clients.get_mut(&e.window) {
+            let m = e.value_mask;
+            if (c.floating || floating_layout == Some(true)) && !c.fullscreen && !c.maximized {
+                if m.contains(ConfigWindow::X) {
+                    c.float_geom.x = e.x as i32;
+                }
+                if m.contains(ConfigWindow::Y) {
+                    c.float_geom.y = e.y as i32;
+                }
+                if m.contains(ConfigWindow::WIDTH) {
+                    c.float_geom.w = e.width.max(1) as u32;
+                }
+                if m.contains(ConfigWindow::HEIGHT) {
+                    c.float_geom.h = e.height.max(1) as u32;
+                }
+                return self.refresh();
+            }
+            // Tiled: tell the client where it really is.
+            if let Some((r, b)) = c.geom {
+                let ev = ConfigureNotifyEvent {
+                    response_type: CONFIGURE_NOTIFY_EVENT,
+                    sequence: 0,
+                    event: e.window,
+                    window: e.window,
+                    above_sibling: NONE,
+                    x: r.x as i16,
+                    y: r.y as i16,
+                    width: r.w as u16,
+                    height: r.h as u16,
+                    border_width: b as u16,
+                    override_redirect: false,
+                };
+                self.conn.send_event(false, e.window, EventMask::STRUCTURE_NOTIFY, ev)?;
+            }
+            return Ok(());
+        }
+        // Unmanaged window: grant the request as is.
+        let aux = ConfigureWindowAux::from_configure_request(&e);
+        self.conn.configure_window(e.window, &aux)?;
+        Ok(())
+    }
+
+    fn screen_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.screens.iter().position(|s| s.geom.contains(x, y))
+    }
+
+    fn on_enter(&mut self, e: EnterNotifyEvent) -> R<()> {
+        if !self.cfg.general.focus_follows_mouse || e.mode != NotifyMode::NORMAL || e.detail == NotifyDetail::INFERIOR || self.drag.is_some() {
+            return Ok(());
+        }
+        // Ignore enters caused by windows moving under a still pointer.
+        let pos = (e.root_x, e.root_y);
+        if pos == self.last_enter {
+            return Ok(());
+        }
+        self.last_enter = pos;
+        if let Some(c) = self.clients.get(&e.event) {
+            if c.group != SCRATCH && self.groups[c.group].screen.is_some() && self.focused() != Some(e.event) {
+                self.focus_window(e.event);
+                self.refresh()?;
+            }
+        } else if e.event == self.root {
+            if let Some(si) = self.screen_at(e.root_x as i32, e.root_y as i32) {
+                if si != self.current_screen {
+                    self.current_screen = si;
+                    self.refresh()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_motion(&mut self, e: MotionNotifyEvent) -> R<()> {
+        if let Some(d) = &self.drag {
+            let (dx, dy) = (e.root_x as i32 - d.ptr.0, e.root_y as i32 - d.ptr.1);
+            let s = d.start;
+            let (w, kind) = (d.win, d.kind);
+            if let Some(c) = self.clients.get_mut(&w) {
+                c.float_geom = match kind {
+                    DragKind::Move => Rect::new(s.x + dx, s.y + dy, s.w, s.h),
+                    DragKind::Resize => Rect::new(s.x, s.y, (s.w as i32 + dx).max(40) as u32, (s.h as i32 + dy).max(30) as u32),
+                };
+                let g = c.float_geom;
+                let b = self.cfg.general.border_width;
+                self.configure(w, g, b)?;
+            }
+            return Ok(());
+        }
+        if e.event == self.root {
+            if let Some(si) = self.screen_at(e.root_x as i32, e.root_y as i32) {
+                if si != self.current_screen {
+                    self.current_screen = si;
+                    self.refresh()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_drag(&mut self, w: Window) -> R<()> {
+        // Moving a floating window onto another screen moves it to that group.
+        if let Some(c) = self.clients.get(&w) {
+            let (cx, cy) = c.float_geom.center();
+            if let Some(si) = self.screen_at(cx, cy) {
+                let target = self.screens[si].group;
+                if target != c.group && c.group != SCRATCH {
+                    let old = c.group;
+                    self.remove_from_group(w, old);
+                    self.add_to_group(w, target);
+                    self.current_screen = si;
+                    self.focus_window(w);
+                }
+            }
+        }
+        self.refresh()
+    }
+
+    fn on_button_press(&mut self, e: ButtonPressEvent) -> R<()> {
+        // Bars
+        if let Some(si) = self.screens.iter().position(|s| s.bar.as_ref().is_some_and(|b| b.win == e.event)) {
+            return self.bar_click(si, e.event_x, e.detail);
+        }
+        let mods = u16::from(e.state) & keys::RELEVANT;
+        if e.event == self.root {
+            let target = if e.child != NONE && self.clients.contains_key(&e.child) { Some(e.child) } else { None };
+            let bind = self.mousebinds.iter().find(|(m, b, _)| *m == mods && *b == e.detail).map(|x| x.2.clone());
+            match (bind, target) {
+                (Some(action), Some(w)) => {
+                    self.focus_window(w);
+                    match action.as_str() {
+                        "move" | "resize" => {
+                            let kind = if action == "move" { DragKind::Move } else { DragKind::Resize };
+                            let c = self.clients.get_mut(&w).unwrap();
+                            if c.fullscreen {
+                                return Ok(());
+                            }
+                            if !c.floating {
+                                // Start floating at the current tiled geometry.
+                                c.floating = true;
+                                if let Some((r, _)) = c.geom {
+                                    c.float_geom = r;
+                                }
+                            }
+                            c.maximized = false;
+                            let start = c.float_geom;
+                            self.float_stack.retain(|&x| x != w);
+                            self.float_stack.push(w);
+                            self.drag = Some(Drag { win: w, kind, ptr: (e.root_x as i32, e.root_y as i32), start });
+                            self.refresh()?;
+                        }
+                        cmd => {
+                            self.refresh()?;
+                            self.run_str(cmd);
+                        }
+                    }
+                }
+                (Some(action), None) if !matches!(action.as_str(), "move" | "resize") => self.run_str(&action),
+                _ => {
+                    if let Some(si) = self.screen_at(e.root_x as i32, e.root_y as i32) {
+                        self.current_screen = si;
+                        self.refresh()?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if self.clients.contains_key(&e.event) {
+            self.focus_window(e.event);
+            if self.cfg.general.bring_front_click {
+                self.float_stack.retain(|&x| x != e.event);
+                self.float_stack.push(e.event);
+            }
+            self.refresh()?;
+            self.conn.allow_events(Allow::REPLAY_POINTER, e.time)?;
+        }
+        Ok(())
+    }
+
+    fn on_key(&mut self, e: KeyPressEvent) -> R<()> {
+        let sym = self.keymap.keysym(e.detail);
+        let mods = u16::from(e.state) & keys::RELEVANT;
+        if self.mode.is_some() {
+            if sym == 0xff1b {
+                return self.exit_mode();
+            }
+            if let Some(cmd) = self.mode_binds.get(&(mods, sym)).cloned() {
+                self.execute(cmd)?;
+            }
+            return Ok(());
+        }
+        if let Some(cmd) = self.keybinds.get(&(mods, sym)).cloned() {
+            debug!("key {:#x}+{:#x} -> {cmd:?}", mods, sym);
+            self.execute(cmd)?;
+        }
+        Ok(())
+    }
+
+    fn on_property(&mut self, e: PropertyNotifyEvent) -> R<()> {
+        let a = &self.atoms;
+        if self.docks.contains_key(&e.window) {
+            if e.atom == a._NET_WM_STRUT_PARTIAL || e.atom == a._NET_WM_STRUT {
+                let s = xutil::strut(&self.conn, a, e.window).unwrap_or([0; 4]);
+                self.docks.insert(e.window, s);
+                self.refresh()?;
+            }
+            return Ok(());
+        }
+        if !self.clients.contains_key(&e.window) {
+            return Ok(());
+        }
+        if e.atom == a._NET_WM_NAME || e.atom == u32::from(AtomEnum::WM_NAME) {
+            let t = xutil::title(&self.conn, a, e.window);
+            self.clients.get_mut(&e.window).unwrap().title = t;
+            self.bars_dirty = true;
+        } else if e.atom == u32::from(AtomEnum::WM_HINTS) {
+            let (urgent, input) = xutil::wm_hints(&self.conn, e.window);
+            let focused = self.x_focus == Some(e.window);
+            let c = self.clients.get_mut(&e.window).unwrap();
+            c.urgent = urgent && !focused;
+            c.accepts_input = input;
+            self.update_border(e.window)?;
+            self.bars_dirty = true;
+        }
+        Ok(())
+    }
+
+    fn on_client_message(&mut self, e: ClientMessageEvent) -> R<()> {
+        let a = &self.atoms;
+        let d = e.data.as_data32();
+        if e.type_ == a._NET_ACTIVE_WINDOW && self.clients.contains_key(&e.window) {
+            self.activate(e.window)?;
+        } else if e.type_ == a._NET_WM_STATE && self.clients.contains_key(&e.window) {
+            for prop in [d[1], d[2]] {
+                let c = self.clients.get_mut(&e.window).unwrap();
+                let set = |cur: bool| match d[0] {
+                    0 => false,
+                    1 => true,
+                    _ => !cur,
+                };
+                if prop == a._NET_WM_STATE_FULLSCREEN && self.cfg.general.auto_fullscreen {
+                    c.fullscreen = set(c.fullscreen);
+                    let fs = c.fullscreen;
+                    let v: Vec<u32> = if fs { vec![a._NET_WM_STATE_FULLSCREEN] } else { vec![] };
+                    self.conn.change_property32(PropMode::REPLACE, e.window, a._NET_WM_STATE, AtomEnum::ATOM, &v)?;
+                } else if prop == a._NET_WM_STATE_DEMANDS_ATTENTION {
+                    c.urgent = set(c.urgent) && self.x_focus != Some(e.window);
+                }
+            }
+            self.refresh()?;
+        } else if e.type_ == a._NET_CURRENT_DESKTOP {
+            if let Some(g) = self.groups.get(d[0] as usize) {
+                let name = g.name.clone();
+                self.execute(Cmd::ToGroup(name))?;
+            }
+        } else if e.type_ == a._NET_CLOSE_WINDOW {
+            self.kill(e.window)?;
+        } else if e.type_ == a.WM_CHANGE_STATE && d[0] == 3 {
+            if let Some(c) = self.clients.get_mut(&e.window) {
+                c.minimized = true;
+            }
+            self.refresh()?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Commands
+    // ------------------------------------------------------------------
+
+    fn focus_window(&mut self, w: Window) {
+        let Some(c) = self.clients.get(&w) else { return };
+        let gi = c.group;
+        if gi == SCRATCH {
+            return;
+        }
+        let g = &mut self.groups[gi];
+        g.focus = Some(w);
+        g.history.retain(|&x| x != w);
+        g.history.push(w);
+        if let Some(si) = g.screen {
+            self.current_screen = si;
+        }
+    }
+
+    /// Brings a window into view (switching group if needed) and focuses it.
+    fn activate(&mut self, w: Window) -> R<()> {
+        let Some(c) = self.clients.get_mut(&w) else { return Ok(()) };
+        c.minimized = false;
+        let gi = c.group;
+        if gi != SCRATCH && self.groups[gi].screen.is_none() {
+            self.view_group(gi);
+        }
+        self.focus_window(w);
+        self.float_stack.retain(|&x| x != w);
+        self.float_stack.push(w);
+        self.refresh()
+    }
+
+    fn kill(&mut self, w: Window) -> R<()> {
+        let Some(c) = self.clients.get(&w) else { return Ok(()) };
+        if c.can_delete {
+            self.send_protocol(w, self.atoms.WM_DELETE_WINDOW)?;
+        } else {
+            self.conn.kill_client(w)?;
+        }
+        Ok(())
+    }
+
+    fn cur_group(&self) -> usize {
+        self.screens[self.current_screen].group
+    }
+
+    /// Shows group `gi` on the current screen (swapping screens if it is
+    /// already visible elsewhere, like Qtile).
+    fn view_group(&mut self, gi: usize) {
+        let cs = self.current_screen;
+        let old = self.screens[cs].group;
+        if old == gi {
+            return;
+        }
+        if let Some(other) = self.groups[gi].screen {
+            self.screens[other].group = old;
+            self.groups[old].screen = Some(other);
+        } else {
+            self.groups[old].screen = None;
+        }
+        self.screens[cs].prev_group = old;
+        self.screens[cs].group = gi;
+        self.groups[gi].screen = Some(cs);
+        if !self.groups[gi].spawned {
+            self.groups[gi].spawned = true;
+            for c in self.groups[gi].spawn.clone() {
+                spawn(&c);
+            }
+        }
+    }
+
+    fn group_index(&self, name: &str) -> Option<usize> {
+        self.groups.iter().position(|g| g.name == name).or_else(|| {
+            // Also accept 1-based indices.
+            name.parse::<usize>().ok().filter(|&i| i >= 1 && i <= self.groups.len() && !self.groups.iter().any(|g| g.name == name)).map(|i| i - 1)
+        })
+    }
+
+    fn cycle_focus(&mut self, delta: isize) {
+        let gi = self.cur_group();
+        let g = &self.groups[gi];
+        let wins: Vec<Window> = g.windows.iter().copied().filter(|w| !self.clients[w].minimized).collect();
+        if wins.is_empty() {
+            return;
+        }
+        let cur = g.focus.and_then(|f| wins.iter().position(|&w| w == f)).unwrap_or(0) as isize;
+        let next = wins[(cur + delta).rem_euclid(wins.len() as isize) as usize];
+        self.focus_window(next);
+        if self.clients[&next].floating {
+            self.float_stack.retain(|&x| x != next);
+            self.float_stack.push(next);
+        }
+    }
+
+    fn shuffle(&mut self, delta: isize) {
+        let gi = self.cur_group();
+        let Some(f) = self.groups[gi].focus else { return };
+        let g = &mut self.groups[gi];
+        let Some(i) = g.windows.iter().position(|&w| w == f) else { return };
+        let n = g.windows.len() as isize;
+        let j = (i as isize + delta).rem_euclid(n) as usize;
+        g.windows.swap(i, j);
+    }
+
+    fn layout_focus_info(&self) -> (usize, usize) {
+        let g = &self.groups[self.cur_group()];
+        let tiled: Vec<Window> = g.windows.iter().copied().filter(|w| self.clients[w].is_tiled()).collect();
+        let idx = g.focus.and_then(|f| tiled.iter().position(|&w| w == f)).unwrap_or(0);
+        (idx, tiled.len())
+    }
+
+    fn enter_mode(&mut self, name: &str) -> R<()> {
+        let Some(binds) = self.cfg.modes.get(name) else {
+            return self.notify("Spider", &format!("unknown mode `{name}`"), Urgency::Normal);
+        };
+        self.mode_binds.clear();
+        for k in binds {
+            if let (Ok(b), Ok(c)) = (keys::parse_binding(&k.keys, self.modkey), Cmd::parse(&k.command)) {
+                self.mode_binds.insert(b, c);
+            }
+        }
+        self.conn.grab_keyboard(false, self.root, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?;
+        self.mode = Some(name.to_string());
+        self.bars_dirty = true;
+        Ok(())
+    }
+
+    fn exit_mode(&mut self) -> R<()> {
+        if self.mode.take().is_some() {
+            self.conn.ungrab_keyboard(CURRENT_TIME)?;
+            self.bars_dirty = true;
+        }
+        Ok(())
+    }
+
+    fn show_scratch(&mut self, w: Window) -> R<()> {
+        let gi = self.cur_group();
+        let area = self.usable_area(self.current_screen);
+        let name = self.clients[&w].scratch.clone().unwrap_or_default();
+        let sc = self.cfg.scratchpads.iter().find(|s| s.name == name).cloned();
+        let c = self.clients.get_mut(&w).unwrap();
+        if c.group != SCRATCH {
+            let old = c.group;
+            self.remove_from_group(w, old);
+        }
+        let c = self.clients.get_mut(&w).unwrap();
+        c.floating = true;
+        c.minimized = false;
+        if let Some(s) = sc {
+            let (fw, fh) = ((area.w as f32 * s.width) as u32, (area.h as f32 * s.height) as u32);
+            let x = s.x.map(|x| area.x + (area.w as f32 * x) as i32).unwrap_or(area.x + (area.w - fw) as i32 / 2);
+            let y = s.y.map(|y| area.y + (area.h as f32 * y) as i32).unwrap_or(area.y + (area.h - fh) as i32 / 4);
+            c.float_geom = Rect::new(x, y, fw, fh);
+        }
+        self.add_to_group(w, gi);
+        self.float_stack.retain(|&x| x != w);
+        self.float_stack.push(w);
+        self.focus_window(w);
+        Ok(())
+    }
+
+    fn toggle_scratchpad(&mut self, name: &str) -> R<()> {
+        let existing = self.clients.values().find(|c| c.scratch.as_deref() == Some(name)).map(|c| (c.win, c.group));
+        match existing {
+            Some((w, g)) if g == self.cur_group() => {
+                // Hide it.
+                self.remove_from_group(w, g);
+                self.clients.get_mut(&w).unwrap().group = SCRATCH;
+            }
+            Some((w, _)) => self.show_scratch(w)?,
+            None => match self.cfg.scratchpads.iter().find(|s| s.name == name) {
+                Some(s) => {
+                    self.pending_scratch.push(s.name.clone());
+                    spawn(&s.command);
+                }
+                None => return self.notify("Spider", &format!("unknown scratchpad `{name}`"), Urgency::Normal),
+            },
+        }
+        self.refresh()
+    }
+
+    fn notify(&mut self, title: &str, body: &str, urgency: Urgency) -> R<()> {
+        let n = Notification::new(title).body(body).urgency(urgency).timeout(Duration::from_secs(6));
+        let area = self.usable_area(self.current_screen);
+        self.popups.notify(&self.conn, &n, area)?;
+        Ok(())
+    }
+
+    /// Shows a popup on the current screen.
+    pub fn show_popup(&mut self, p: Popup) -> R<()> {
+        let area = self.usable_area(self.current_screen);
+        self.popups.toggle(&self.conn, p, area, None)?;
+        Ok(())
+    }
+
+    fn popup_event(&mut self, ev: PopupEvent) -> R<()> {
+        debug!("popup event {ev:?}");
+        match ev {
+            PopupEvent::Clicked { command: Some(c), .. } | PopupEvent::Slider { command: Some(c), .. } => self.run_str(&c),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Parses and runs a command string, reporting errors as notifications.
+    pub fn run_str(&mut self, s: &str) {
+        match Cmd::parse(s) {
+            Ok(c) => {
+                if let Err(e) = self.execute(c) {
+                    log!("command `{s}` failed: {e}");
+                }
+            }
+            Err(e) => {
+                log!("{e}");
+                let _ = self.notify("Spider: bad command", &e, Urgency::Normal);
+            }
+        }
+    }
+
+    pub fn execute(&mut self, cmd: Cmd) -> R<()> {
+        let focused = self.focused();
+        match cmd {
+            Cmd::Spawn(c) => spawn(&c),
+            Cmd::Kill => {
+                if let Some(w) = focused {
+                    self.kill(w)?;
+                }
+            }
+            Cmd::KillWindow(w) => self.kill(w)?,
+            Cmd::FocusNext | Cmd::FocusPrev => {
+                self.cycle_focus(if cmd == Cmd::FocusNext { 1 } else { -1 });
+                self.refresh()?;
+                if self.cfg.general.cursor_warp {
+                    if let Some(w) = self.focused() {
+                        self.warp_to(w)?;
+                    }
+                }
+            }
+            Cmd::FocusWindow(w) => self.activate(w)?,
+            Cmd::FocusUrgent => {
+                if let Some(w) = self.clients.values().find(|c| c.urgent).map(|c| c.win) {
+                    self.activate(w)?;
+                }
+            }
+            Cmd::ShuffleNext => {
+                self.shuffle(1);
+                self.refresh()?;
+            }
+            Cmd::ShufflePrev => {
+                self.shuffle(-1);
+                self.refresh()?;
+            }
+            Cmd::SwapMaster => {
+                let gi = self.cur_group();
+                if let Some(f) = focused {
+                    let g = &mut self.groups[gi];
+                    if let Some(i) = g.windows.iter().position(|&w| w == f) {
+                        if i == 0 && g.windows.len() > 1 {
+                            g.windows.swap(0, 1);
+                            g.focus = Some(g.windows[0]);
+                        } else {
+                            g.windows.remove(i);
+                            g.windows.insert(0, f);
+                        }
+                    }
+                }
+                self.refresh()?;
+            }
+            Cmd::NextLayout | Cmd::PrevLayout => {
+                let gi = self.cur_group();
+                let g = &mut self.groups[gi];
+                let n = g.layouts.len();
+                g.layout = if cmd == Cmd::NextLayout { (g.layout + 1) % n } else { (g.layout + n - 1) % n };
+                self.refresh()?;
+            }
+            Cmd::SetLayout(name) => {
+                let gi = self.cur_group();
+                let g = &mut self.groups[gi];
+                match g.layouts.iter().position(|l| l.name() == name) {
+                    Some(i) => g.layout = i,
+                    None => return self.notify("Spider", &format!("layout `{name}` is not configured"), Urgency::Normal),
+                }
+                self.refresh()?;
+            }
+            Cmd::Layout(c) => {
+                let (idx, n) = self.layout_focus_info();
+                let gi = self.cur_group();
+                let g = &mut self.groups[gi];
+                let li = g.layout;
+                if g.layouts[li].command(&c, idx, n) {
+                    self.refresh()?;
+                } else if let (Some(w), "grow" | "shrink") = (focused, c.as_str()) {
+                    // Floating windows: grow/shrink by 40px.
+                    let d = if c == "grow" { 40 } else { -40 };
+                    self.execute(Cmd::FloatResize(d, d))?;
+                    let _ = w;
+                }
+            }
+            Cmd::ToggleFloating => {
+                if let Some(w) = focused {
+                    let c = self.clients.get_mut(&w).unwrap();
+                    c.floating = !c.floating;
+                    c.maximized = false;
+                    if c.floating {
+                        if let Some((r, _)) = c.geom {
+                            c.float_geom = r;
+                        }
+                        self.float_stack.retain(|&x| x != w);
+                        self.float_stack.push(w);
+                    }
+                    self.refresh()?;
+                }
+            }
+            Cmd::ToggleFullscreen => {
+                if let Some(w) = focused {
+                    let c = self.clients.get_mut(&w).unwrap();
+                    c.fullscreen = !c.fullscreen;
+                    let v: Vec<u32> = if c.fullscreen { vec![self.atoms._NET_WM_STATE_FULLSCREEN] } else { vec![] };
+                    self.conn.change_property32(PropMode::REPLACE, w, self.atoms._NET_WM_STATE, AtomEnum::ATOM, &v)?;
+                    self.refresh()?;
+                }
+            }
+            Cmd::ToggleMaximize => {
+                if let Some(w) = focused {
+                    let c = self.clients.get_mut(&w).unwrap();
+                    c.maximized = !c.maximized;
+                    self.float_stack.retain(|&x| x != w);
+                    self.float_stack.push(w);
+                    self.refresh()?;
+                }
+            }
+            Cmd::ToggleMinimize => {
+                if let Some(w) = focused {
+                    self.clients.get_mut(&w).unwrap().minimized = true;
+                    self.refresh()?;
+                }
+            }
+            Cmd::UnminimizeAll => {
+                let gi = self.cur_group();
+                for w in self.groups[gi].windows.clone() {
+                    self.clients.get_mut(&w).unwrap().minimized = false;
+                }
+                self.refresh()?;
+            }
+            Cmd::FloatMove(dx, dy) | Cmd::FloatResize(dx, dy) => {
+                if let Some(w) = focused {
+                    let c = self.clients.get_mut(&w).unwrap();
+                    if !c.floating {
+                        c.floating = true;
+                        if let Some((r, _)) = c.geom {
+                            c.float_geom = r;
+                        }
+                    }
+                    let g = &mut c.float_geom;
+                    if matches!(cmd, Cmd::FloatMove(..)) {
+                        g.x += dx;
+                        g.y += dy;
+                    } else {
+                        g.w = (g.w as i32 + dx).max(40) as u32;
+                        g.h = (g.h as i32 + dy).max(30) as u32;
+                    }
+                    self.refresh()?;
+                }
+            }
+            Cmd::FloatCenter => {
+                if let Some(w) = focused {
+                    let area = self.usable_area(self.current_screen);
+                    let c = self.clients.get_mut(&w).unwrap();
+                    if !c.floating {
+                        c.floating = true;
+                        if let Some((r, _)) = c.geom {
+                            c.float_geom = r;
+                        }
+                    }
+                    let g = c.float_geom;
+                    c.float_geom = area.centered(g.w.min(area.w), g.h.min(area.h));
+                    self.refresh()?;
+                }
+            }
+            Cmd::BringToFront => {
+                if let Some(w) = focused {
+                    self.float_stack.retain(|&x| x != w);
+                    self.float_stack.push(w);
+                    self.refresh()?;
+                }
+            }
+            Cmd::ToGroup(name) => {
+                if let Some(gi) = self.group_index(&name) {
+                    self.view_group(gi);
+                    self.refresh()?;
+                }
+            }
+            Cmd::MoveToGroup(ref name) | Cmd::MoveAndFollow(ref name) => {
+                let follow = matches!(cmd, Cmd::MoveAndFollow(_));
+                if let (Some(w), Some(gi)) = (focused, self.group_index(name)) {
+                    let old = self.clients[&w].group;
+                    if old != gi {
+                        self.remove_from_group(w, old);
+                        self.add_to_group(w, gi);
+                        self.groups[gi].focus = Some(w);
+                        if let Some(sc) = self.clients[&w].scratch.clone() {
+                            let _ = sc;
+                            self.clients.get_mut(&w).unwrap().scratch = None;
+                        }
+                        if follow {
+                            self.view_group(gi);
+                            self.focus_window(w);
+                        }
+                        self.refresh()?;
+                    }
+                }
+            }
+            Cmd::NextGroup | Cmd::PrevGroup => {
+                let n = self.groups.len();
+                let cur = self.cur_group();
+                let step = if cmd == Cmd::NextGroup { 1 } else { n - 1 };
+                let mut gi = cur;
+                for _ in 0..n {
+                    gi = (gi + step) % n;
+                    if self.groups[gi].screen.is_none() {
+                        break;
+                    }
+                }
+                self.view_group(gi);
+                self.refresh()?;
+            }
+            Cmd::LastGroup => {
+                let pg = self.screens[self.current_screen].prev_group;
+                self.view_group(pg);
+                self.refresh()?;
+            }
+            Cmd::ToScreen(i) => {
+                if i < self.screens.len() {
+                    self.current_screen = i;
+                    self.refresh()?;
+                    if let Some(w) = self.focused() {
+                        self.warp_to(w)?;
+                    } else {
+                        let (x, y) = self.screens[i].geom.center();
+                        self.conn.warp_pointer(NONE, self.root, 0, 0, 0, 0, x as i16, y as i16)?;
+                    }
+                }
+            }
+            Cmd::NextScreen => {
+                let n = self.screens.len();
+                self.execute(Cmd::ToScreen((self.current_screen + 1) % n))?;
+            }
+            Cmd::PrevScreen => {
+                let n = self.screens.len();
+                self.execute(Cmd::ToScreen((self.current_screen + n - 1) % n))?;
+            }
+            Cmd::MoveToScreen(i) => {
+                if let (Some(w), true) = (focused, i < self.screens.len()) {
+                    let name = self.groups[self.screens[i].group].name.clone();
+                    self.execute(Cmd::MoveToGroup(name))?;
+                    let _ = w;
+                }
+            }
+            Cmd::ToggleScratchpad(name) => self.toggle_scratchpad(&name)?,
+            Cmd::Menu(name) => {
+                let Some(m) = self.cfg.menus.iter().find(|m| m.name == name).cloned() else {
+                    return self.notify("Spider", &format!("unknown menu `{name}`"), Urgency::Normal);
+                };
+                let mut menu = Menu::new(&format!("menu-{name}")).theme(self.cfg.theme.clone()).pos(PopupPos::Center);
+                if let Some(w) = m.width {
+                    menu = menu.width(w);
+                }
+                if let Some(t) = &m.title {
+                    menu = menu.title(t);
+                }
+                for e in &m.entries {
+                    menu = if e.command.is_empty() { menu.separator() } else { menu.entry(&e.label, &e.command) };
+                }
+                self.show_popup(menu.build())?;
+            }
+            Cmd::Chord(name) => self.enter_mode(&name)?,
+            Cmd::ChordExit => self.exit_mode()?,
+            Cmd::ToggleBar => {
+                let cs = self.current_screen;
+                let s = &mut self.screens[cs];
+                s.bar_visible = !s.bar_visible;
+                if let Some(b) = &s.bar {
+                    if s.bar_visible {
+                        self.conn.map_window(b.win)?;
+                    } else {
+                        self.conn.unmap_window(b.win)?;
+                    }
+                }
+                self.refresh()?;
+            }
+            Cmd::Notify(t, b) => self.notify(&t, &b, Urgency::Normal)?,
+            Cmd::Popup(text) => {
+                let p = Popup::new("message").theme(self.cfg.theme.clone()).width(360).pos(PopupPos::Center).text(&text).timeout(Duration::from_secs(5));
+                self.show_popup(p)?;
+            }
+            Cmd::ClosePopups => self.popups.close_all(&self.conn)?,
+            Cmd::Reload => self.reload()?,
+            Cmd::Restart => {
+                self.restart = true;
+                self.running = false;
+            }
+            Cmd::Quit => self.running = false,
+            Cmd::Chain(cmds) => {
+                for c in cmds {
+                    self.execute(c)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reloads the configuration file without restarting.
+    pub fn reload(&mut self) -> R<()> {
+        let path = self.config_path.clone();
+        let (cfg, err) = crate::config::Config::load(path.as_deref());
+        if let Some(e) = err {
+            log!("reload failed: {e}");
+            return self.notify("Spider: configuration error", &e, Urgency::Critical);
+        }
+        // Keep Rust-provided widgets when the config came from code.
+        let factory = self.cfg.widget_factory.clone();
+        self.cfg = cfg;
+        spider_extra::theme::set_current(self.cfg.theme.clone());
+        if self.cfg.widget_factory.is_none() {
+            self.cfg.widget_factory = factory;
+        }
+        self.modkey = keys::modmask(&self.cfg.general.modkey).unwrap_or(keys::MOD4);
+        self.popups.theme = self.cfg.theme.clone();
+        self.exit_mode()?;
+        self.grab_bindings()?;
+        let screens_groups: Vec<String> = self.screens.iter().map(|s| self.groups[s.group].name.clone()).collect();
+        let old = std::mem::take(&mut self.groups);
+        self.build_groups(Some(old));
+        for (si, name) in screens_groups.iter().enumerate() {
+            let gi = self.groups.iter().position(|g| &g.name == name).filter(|&g| self.groups[g].screen.is_none());
+            let gi = gi.or_else(|| (0..self.groups.len()).find(|&g| self.groups[g].screen.is_none())).unwrap_or(0);
+            self.screens[si].group = gi;
+            self.screens[si].prev_group = gi;
+            self.groups[gi].screen = Some(si);
+        }
+        for c in self.clients.values_mut() {
+            c.geom = None;
+            c.border_pixel = 0;
+        }
+        self.destroy_bars()?;
+        self.create_bars()?;
+        self.x_focus = None;
+        self.refresh()?;
+        self.notify("Spider", "Configuration reloaded", Urgency::Low)?;
+        log!("configuration reloaded");
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // IPC
+    // ------------------------------------------------------------------
+
+    fn handle_ipc(&mut self) {
+        let Some(ipc) = self.ipc.as_ref() else { return };
+        let reqs = ipc.accept_all();
+        for (req, mut stream) in reqs {
+            let reply = self.ipc_request(&req);
+            crate::ipc::reply(&mut stream, &reply);
+        }
+    }
+
+    fn ipc_request(&mut self, req: &str) -> String {
+        let req = req.trim();
+        let (verb, arg) = req.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((req, ""));
+        match verb {
+            "state" => serde_json::to_string_pretty(&self.wm_state(self.current_screen)).unwrap_or_default(),
+            "windows" => {
+                let v: Vec<serde_json::Value> = self
+                    .clients
+                    .values()
+                    .map(|c| {
+                        serde_json::json!({
+                            "id": c.win, "title": c.title, "class": c.class, "instance": c.instance,
+                            "type": c.wtype, "floating": c.floating, "fullscreen": c.fullscreen,
+                            "minimized": c.minimized, "urgent": c.urgent,
+                            "group": self.groups.get(c.group).map(|g| g.name.clone()),
+                            "scratchpad": c.scratch,
+                        })
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            }
+            "screens" => {
+                let v: Vec<serde_json::Value> = self
+                    .screens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| serde_json::json!({"index": i, "geometry": s.geom, "group": self.groups[s.group].name, "usable": self.usable_area(i)}))
+                    .collect();
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            }
+            "keys" => {
+                let mut v: Vec<String> = self.cfg.keys.iter().map(|k| format!("{:<28} {}", k.keys, k.command)).collect();
+                v.sort();
+                v.join("\n")
+            }
+            "popup-json" => match crate::ipc::PopupSpec::parse(arg) {
+                Ok(spec) => {
+                    let p = spec.build(&self.cfg.theme);
+                    match self.show_popup(p) {
+                        Ok(()) => "ok".into(),
+                        Err(e) => format!("error: {e}"),
+                    }
+                }
+                Err(e) => format!("error: {e}"),
+            },
+            _ => match Cmd::parse(req) {
+                Ok(c) => match self.execute(c) {
+                    Ok(()) => "ok".into(),
+                    Err(e) => format!("error: {e}"),
+                },
+                Err(e) => format!("error: {e}"),
+            },
+        }
+    }
+}
+
+static TERMINATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    TERMINATE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SIGTERM/SIGINT/SIGHUP end the main loop cleanly so hidden windows are
+/// mapped back before exiting.
+fn install_signal_handlers() {
+    unsafe {
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::signal(sig, on_signal as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+/// Spawns a shell command, detached from Spider's process group.
+pub fn spawn(cmd: &str) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let r = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn();
+    match r {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => log!("spawn `{cmd}` failed: {e}"),
+    }
+}
