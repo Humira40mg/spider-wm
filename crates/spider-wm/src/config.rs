@@ -65,6 +65,10 @@ pub struct General {
     pub group_keys: bool,
     /// Name announced through `_NET_WM_NAME` (some Java apps need "LG3D").
     pub wmname: String,
+    /// WM_CLASS names (class or instance, case-insensitive) of windows that
+    /// must keep rendering while hidden: instead of being unmapped (Iconic),
+    /// they stay mapped off-screen (games, 3D viewports captured by tools…).
+    pub keep_rendered: Vec<String>,
 }
 
 impl Default for General {
@@ -86,6 +90,7 @@ impl Default for General {
             auto_fullscreen: true,
             group_keys: true,
             wmname: "Spider".into(),
+            keep_rendered: Vec::new(),
         }
     }
 }
@@ -217,6 +222,8 @@ pub struct RuleCfg {
     pub center: Option<bool>,
     /// Floating size [w, h].
     pub size: Option<[u32; 2]>,
+    /// Same as `general.keep_rendered`, matched by this rule.
+    pub keep_rendered: Option<bool>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -393,5 +400,15 @@ mod tests {
         assert!(m.matches("Firefox", "Navigator", "x", "normal"));
         assert!(!m.matches("Chromium", "", "", "normal"));
         assert!(!Match::default().matches("a", "b", "c", "d"));
+    }
+
+    #[test]
+    fn keep_rendered() {
+        let c = Config::from_toml(
+            "[general]\nkeep_rendered = [\"robloxstudiobeta.exe\"]\n[[rules]]\nclass = \"steam_app_1\"\nkeep_rendered = true",
+        )
+        .unwrap();
+        assert_eq!(c.general.keep_rendered, ["robloxstudiobeta.exe"]);
+        assert_eq!(c.rules[0].keep_rendered, Some(true));
     }
 }
