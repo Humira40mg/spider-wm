@@ -30,6 +30,7 @@ The repository contains two crates:
 - Live config reload (`mod+ctrl+r`); errors are shown as a notification instead of crashing
 - In-place `restart` that keeps windows and groups, even after the binary was updated
 - IPC over a Unix socket and the `spiderctl` CLI (the equivalent of `qtile cmd-obj`)
+- **MCP server** (`spider-mcp`) so AI agents like Claude Code can see and drive the desktop, with a policy you control
 
 **Bar and widgets (`spider-extra`)**
 - Floating or docked bar, rounded, with a gradient or border, at the top or bottom
@@ -56,7 +57,7 @@ Requires Rust ≥ 1.88. No system library is needed: the `x11rb` crate speaks th
 git clone https://github.com/Humira40mg/spider-wm
 cd spider-wm
 cargo build --release
-sudo install -Dm755 target/release/spider-wm target/release/spiderctl -t /usr/local/bin
+sudo install -Dm755 target/release/spider-wm target/release/spiderctl target/release/spider-mcp -t /usr/local/bin
 sudo install -Dm644 spider.desktop /usr/share/xsessions/spider.desktop   # for GDM/SDDM/LightDM/Ly
 ```
 
@@ -170,6 +171,42 @@ spiderctl popup-json '{"title":"Backup","progress":0.6,"position":"bottom_right"
 
 ![Calendar](docs/screenshots/calendar.png)
 
+## AI agents (MCP)
+
+`spider-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server: it lets an agent such as Claude Code look at your desktop and act on it, through Spider's IPC socket.
+
+```bash
+claude mcp add spider -- spider-mcp
+```
+
+| Tool | What it does |
+|---|---|
+| `get_state`, `list_windows` | screens, groups, layout, every window (class, group, visibility, geometry…) |
+| `run_command` | any Spider command: `focus_window <id>`, `to_group 3`, `set_layout max`… |
+| `ask` | a question in a popup on your desktop; returns the button you click |
+| `notify` | a notification |
+| `set_status` | a text in your bar (`var` widget) saying what the agent is doing |
+| `screenshot` | a screen or one window, even on a hidden group (with picom and `keep_rendered`) |
+| `wait_for_window` | waits for a window to appear, e.g. after `spawn` |
+
+What the agent may do is up to you, in the config:
+
+```toml
+[mcp]
+allow_commands = true          # never quit/restart/reload
+allow_spawn = false            # spawn = any shell command, off by default
+allow_screenshots = true
+screenshot_exclude = ["discord", "signal"]   # refused, and blacked out on screen captures
+allow_ask = true
+```
+
+`ask` and `set_var` work from shell scripts too:
+
+```bash
+[ "$(spiderctl ask '{"question":"Deploy to prod?","buttons":["Yes","No"]}')" = Yes ] && ./deploy.sh
+spiderctl set_var status "backup 42%"
+```
+
 ## Architecture
 
 ```
@@ -189,7 +226,8 @@ crates/
     ├── command.rs        commands (the equivalent of lazy.*)
     ├── keys.rs           key binding parsing, keysyms
     ├── ipc.rs            Unix socket, JSON popups
-    └── bin/spiderctl.rs
+    ├── mcp.rs            MCP server: tools, policy, screenshots
+    └── bin/              spiderctl, spider-mcp
 ```
 
 The core follows a simple principle: every command changes the model (clients, groups, screens), then `refresh()` pushes that model to the X server, sending only what changed. The main loop `poll()`s the X socket and the IPC socket, and otherwise wakes up twice per second for widgets, or sooner when one asks for it (`next_poll`, e.g. the next GIF frame).

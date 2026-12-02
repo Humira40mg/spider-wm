@@ -372,6 +372,16 @@ entries = [
   { label = "Editor", command = "spawn code || gedit || mousepad" },
 ]
 
+# -------------------------------------------------------------------- mcp
+# `spider-mcp` lets AI agents (Claude Code…) see and drive Spider through the
+# Model Context Protocol:  claude mcp add spider -- spider-mcp
+[mcp]
+allow_commands = true           # focus, move, layouts, groups… (never quit/restart/reload)
+allow_spawn = false             # `spawn` runs any shell command
+allow_screenshots = true
+screenshot_exclude = []         # classes never captured, blacked out on screens: ["discord"]
+allow_ask = true                # questions in a popup, answered by a click
+
 # -------------------------------------------------------------------- bar
 [bar]
 height = 30
@@ -404,6 +414,10 @@ fg = "#6c7086"
 
 [[bar.widgets]]
 type = "chord"
+
+[[bar.widgets]]
+type = "var"                    # text set with `spiderctl set_var status …` (AI agents)
+fg = "#f9e2af"
 
 [[bar.widgets]]
 type = "window_name"

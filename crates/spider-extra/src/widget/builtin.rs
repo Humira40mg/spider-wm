@@ -211,6 +211,13 @@ pub fn chord() -> TextBox {
         .fg(Color::rgb(0xf9, 0xe2, 0xaf))
 }
 
+/// Text set over IPC with `spiderctl set_var <name> <text>` (hidden when
+/// empty). The MCP server uses the `status` variable.
+pub fn var(name: &str) -> TextBox {
+    let name = name.to_string();
+    TextBox::new("var").source(None, move |s| s.vars.get(&name).cloned().unwrap_or_default())
+}
+
 /// Static text.
 pub fn text(t: &str) -> TextBox {
     TextBox::new("text").text(t)
