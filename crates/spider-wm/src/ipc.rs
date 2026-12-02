@@ -69,8 +69,13 @@ pub fn reply(s: &mut UnixStream, msg: &str) {
 
 /// Sends one request and returns the reply.
 pub fn request(msg: &str) -> std::io::Result<String> {
+    request_timeout(msg, Some(Duration::from_secs(5)))
+}
+
+/// Same, waiting at most `timeout` for the reply (`None`: forever).
+pub fn request_timeout(msg: &str, timeout: Option<Duration>) -> std::io::Result<String> {
     let mut s = UnixStream::connect(socket_path())?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.set_read_timeout(timeout)?;
     s.write_all(msg.replace('\n', " ").as_bytes())?;
     s.write_all(b"\n")?;
     let mut out = String::new();

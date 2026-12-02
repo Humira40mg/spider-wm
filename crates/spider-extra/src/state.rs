@@ -21,6 +21,9 @@ pub struct WmState {
     pub tray_icons: usize,
     pub tray_icon_size: u32,
     pub tray_padding: u32,
+    /// Free-form texts set over IPC (`spiderctl set_var <name> <text>`),
+    /// shown by `var` widgets — e.g. what an AI agent is doing.
+    pub vars: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

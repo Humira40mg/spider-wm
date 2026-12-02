@@ -16,7 +16,7 @@ pub struct WidgetSpec {
     /// Widget type: groupbox, window_name, clock, cpu, memory, battery,
     /// volume, net, load, thermal, backlight, disk, script, text, launcher,
     /// current_layout, window_count, chord, tasklist, spacer, sep, graph,
-    /// image, analogue_clock, quick_exit.
+    /// image, analogue_clock, quick_exit, var.
     #[serde(rename = "type")]
     pub kind: String,
     pub text: Option<String>,
@@ -33,7 +33,8 @@ pub struct WidgetSpec {
     pub width: Option<f32>,
     pub align: Option<Align>,
     pub stretch: Option<bool>,
-    /// Network interface / thermal zone / mount point / graph source / png path.
+    /// Network interface / thermal zone / mount point / graph source / png
+    /// path / variable name for `var` (default `status`).
     pub source: Option<String>,
     pub style: Option<GroupBoxStyle>,
     pub hide_unused: Option<bool>,
@@ -112,6 +113,7 @@ impl WidgetSpec {
             "window_name" => Some(builtin::window_name()),
             "window_count" => Some(builtin::window_count()),
             "chord" => Some(builtin::chord()),
+            "var" => Some(builtin::var(self.source.as_deref().unwrap_or("status"))),
             "quick_exit" => Some(builtin::quick_exit()),
             _ => None,
         };
@@ -211,7 +213,7 @@ mod tests {
         for k in [
             "groupbox", "window_name", "clock", "cpu", "memory", "battery", "volume", "net", "load", "thermal",
             "backlight", "disk", "text", "current_layout", "window_count", "chord", "tasklist", "spacer", "sep",
-            "graph", "analogue_clock", "quick_exit",
+            "graph", "analogue_clock", "quick_exit", "var",
         ] {
             assert!(WidgetSpec::new(k).build().is_ok(), "{k}");
         }

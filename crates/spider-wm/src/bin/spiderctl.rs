@@ -14,6 +14,9 @@ fn usage() {
            spiderctl keys                 configured key bindings\n  \
            spiderctl notify <title> [body]\n  \
            spiderctl popup-json '<json>'  show a popup described in JSON\n  \
+           spiderctl ask '<json>'         ask a question, print the clicked button\n  \
+           spiderctl set_var <name> [text]  text shown by `var` widgets (empty: clear)\n  \
+           spiderctl set_var_for <seconds> <name> <text>  same, removed after a delay\n  \
            spiderctl commands             list every command\n  \
            spiderctl layouts              list layouts\n  \
            spiderctl default-config       print the default config\n\n\
@@ -21,7 +24,9 @@ fn usage() {
            spiderctl to_group 3\n  \
            spiderctl spawn firefox\n  \
            spiderctl notify \"Build done\" \"cargo finished in 12s\"\n  \
-           spiderctl popup-json '{{\"title\":\"Hi\",\"buttons\":[{{\"label\":\"OK\",\"command\":\"close_popups\"}}]}}'"
+           spiderctl popup-json '{{\"title\":\"Hi\",\"buttons\":[{{\"label\":\"OK\",\"command\":\"close_popups\"}}]}}'\n  \
+           spiderctl ask '{{\"question\":\"Reboot now?\",\"buttons\":[\"Yes\",\"No\"],\"timeout\":60}}'\n\n\
+         AI agents: `spider-mcp` is a Model Context Protocol server (claude mcp add spider -- spider-mcp)."
     );
 }
 
@@ -39,7 +44,20 @@ fn main() {
         }
         "layouts" => return println!("{}", spider_wm::layout::LAYOUTS.join("\n")),
         "default-config" => return print!("{}", spider_wm::config::DEFAULT_CONFIG),
-        "notify" => format!("notify {}|{}", args.get(1).cloned().unwrap_or_default(), args[2..].join(" ")),
+        "notify" => format!("notify {}|{}", args.get(1).cloned().unwrap_or_default(), args.get(2..).unwrap_or_default().join(" ")),
+        "ask" => {
+            // Waits for the click; prints the label (nothing when dismissed).
+            let reply = ipc::request_timeout(&format!("ask {}", args[1..].join(" ")), None).unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap_or_default();
+            if let Some(e) = v["error"].as_str() {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            match v["answer"].as_str() {
+                Some(a) => return println!("{a}"),
+                None => std::process::exit(2),
+            }
+        }
         "popup-json" => format!("popup-json {}", args[1..].join(" ")),
         _ => args.join(" "),
     };

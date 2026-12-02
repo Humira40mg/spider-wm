@@ -144,6 +144,13 @@ pub struct Wm {
     check_win: Window,
     last_enter: (i16, i16),
     bars_dirty: bool,
+    /// Texts set over IPC (`set_var`), shown by `var` widgets.
+    vars: std::collections::BTreeMap<String, String>,
+    /// When temporary vars (`set_var_for`) disappear.
+    var_expiry: HashMap<String, Instant>,
+    /// `ask` requests waiting for a click: popup name → (client, labels).
+    pending_asks: HashMap<String, (std::os::unix::net::UnixStream, Vec<String>)>,
+    ask_seq: u64,
     pub running: bool,
     pub restart: bool,
     ipc: Option<Ipc>,
@@ -207,6 +214,10 @@ impl Wm {
             check_win,
             last_enter: (-1, -1),
             bars_dirty: true,
+            vars: Default::default(),
+            var_expiry: HashMap::new(),
+            pending_asks: HashMap::new(),
+            ask_seq: 0,
             running: true,
             restart: false,
             ipc: None,
@@ -523,6 +534,9 @@ impl Wm {
             if let Some(d) = self.popups.next_deadline() {
                 timeout = timeout.min(d.saturating_duration_since(Instant::now()));
             }
+            if let Some(d) = self.var_expiry.values().min() {
+                timeout = timeout.min(d.saturating_duration_since(Instant::now()));
+            }
             let mut fds = vec![libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 }];
             if let Some(ipc) = &self.ipc {
                 fds.push(libc::pollfd { fd: ipc.fd(), events: libc::POLLIN, revents: 0 });
@@ -541,6 +555,7 @@ impl Wm {
             for ev in self.popups.tick(&self.conn) {
                 self.popup_event(ev)?;
             }
+            self.expire_vars();
             if Instant::now() >= next_bar_poll || self.bars_dirty {
                 self.draw_bars()?;
                 self.place_tray()?;
@@ -1281,6 +1296,7 @@ impl Wm {
                     screen: g.screen,
                 })
                 .collect(),
+            vars: self.vars.clone(),
             current_group: gi,
             screen: si,
             screen_count: self.screens.len(),
@@ -1867,6 +1883,15 @@ impl Wm {
     fn popup_event(&mut self, ev: PopupEvent) -> R<()> {
         debug!("popup event {ev:?}");
         match ev {
+            PopupEvent::Clicked { popup, id, command: None } if self.pending_asks.contains_key(&popup) => {
+                let (mut s, labels) = self.pending_asks.remove(&popup).unwrap();
+                let answer = id.parse::<usize>().ok().and_then(|i| labels.get(i).cloned());
+                crate::ipc::reply(&mut s, &serde_json::json!({ "answer": answer }).to_string());
+            }
+            PopupEvent::Closed { popup } if self.pending_asks.contains_key(&popup) => {
+                let (mut s, _) = self.pending_asks.remove(&popup).unwrap();
+                crate::ipc::reply(&mut s, &serde_json::json!({ "answer": null }).to_string());
+            }
             PopupEvent::Clicked { command: Some(c), .. }
             | PopupEvent::Slider { command: Some(c), .. }
             | PopupEvent::Command { command: c, .. } => self.run_str(&c),
@@ -2279,8 +2304,86 @@ impl Wm {
         let Some(ipc) = self.ipc.as_ref() else { return };
         let reqs = ipc.accept_all();
         for (req, mut stream) in reqs {
+            if let Some(json) = req.trim().strip_prefix("ask ") {
+                // Answered later, when the user clicks (or closes the popup).
+                if let Err(e) = self.ask(json, stream.try_clone()) {
+                    crate::ipc::reply(&mut stream, &serde_json::json!({ "error": e }).to_string());
+                }
+                continue;
+            }
             let reply = self.ipc_request(&req);
             crate::ipc::reply(&mut stream, &reply);
+        }
+    }
+
+    /// `ask {"question": "…", "title": "…", "buttons": ["Yes", "No"],
+    /// "timeout": 120, "position": "center"}`: a popup whose answer (the
+    /// clicked label, or null) is sent back to the waiting IPC client.
+    fn ask(&mut self, json: &str, stream: std::io::Result<std::os::unix::net::UnixStream>) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Ask {
+            question: String,
+            title: Option<String>,
+            #[serde(default)]
+            buttons: Vec<String>,
+            timeout: Option<f64>,
+            position: Option<String>,
+        }
+        let a: Ask = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let stream = stream.map_err(|e| e.to_string())?;
+        let labels = if a.buttons.is_empty() { vec!["OK".to_string()] } else { a.buttons };
+        self.ask_seq += 1;
+        let name = format!("ask-{}", self.ask_seq);
+        // No keyboard grab: a stray Enter while typing must not answer.
+        let mut p = Popup::new(name.clone()).theme(self.cfg.theme.clone()).width(420).keyboard(false);
+        p.pos = a.position.as_deref().and_then(|s| s.parse::<PopupPos>().ok()).unwrap_or(PopupPos::Center);
+        if let Some(t) = a.timeout.filter(|t| *t > 0.0) {
+            p = p.timeout(Duration::from_secs_f64(t));
+        }
+        if let Some(t) = &a.title {
+            p = p.title(t);
+        }
+        p = p.text(&a.question);
+        let ids: Vec<String> = (0..labels.len()).map(|i| i.to_string()).collect();
+        let b: Vec<(&str, &str)> = ids.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
+        p = p.buttons(&b);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        self.pending_asks.insert(name, (stream, labels));
+        self.show_popup(p).map_err(|e| e.to_string())
+    }
+
+    /// `<name> [text]`: sets (or clears, without text) a var shown by `var`
+    /// widgets, for `ttl` or until changed.
+    fn set_var(&mut self, arg: &str, ttl: Option<Duration>) -> String {
+        let (name, text) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
+        if name.is_empty() {
+            return "error: set_var <name> [text]".into();
+        }
+        if text.is_empty() {
+            self.vars.remove(name);
+            self.var_expiry.remove(name);
+        } else {
+            self.vars.insert(name.to_string(), text.to_string());
+            match ttl {
+                Some(d) => self.var_expiry.insert(name.to_string(), Instant::now() + d),
+                None => self.var_expiry.remove(name),
+            };
+        }
+        self.bars_dirty = true;
+        "ok".into()
+    }
+
+    fn expire_vars(&mut self) {
+        if self.var_expiry.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let gone: Vec<String> = self.var_expiry.iter().filter(|(_, t)| **t <= now).map(|(n, _)| n.clone()).collect();
+        for n in gone {
+            self.var_expiry.remove(&n);
+            self.vars.remove(&n);
+            self.bars_dirty = true;
         }
     }
 
@@ -2300,6 +2403,10 @@ impl Wm {
                             "minimized": c.minimized, "urgent": c.urgent,
                             "group": self.groups.get(c.group).map(|g| g.name.clone()),
                             "scratchpad": c.scratch,
+                            "visible": c.group != SCRATCH && self.groups[c.group].screen.is_some() && !c.minimized,
+                            "focused": self.x_focus == Some(c.win),
+                            "keep_rendered": c.keep_rendered,
+                            "geometry": c.geom.filter(|(_, b)| *b != u32::MAX).map(|(r, b)| serde_json::json!({"x": r.x, "y": r.y, "width": r.w, "height": r.h, "border": b})),
                         })
                     })
                     .collect();
@@ -2314,6 +2421,12 @@ impl Wm {
                     .collect();
                 serde_json::to_string_pretty(&v).unwrap_or_default()
             }
+            "set_var" => self.set_var(arg, None),
+            "set_var_for" => match arg.split_once(' ').map(|(s, rest)| (s.parse::<f64>(), rest.trim())) {
+                Some((Ok(secs), rest)) if secs > 0.0 && secs.is_finite() => self.set_var(rest, Some(Duration::from_secs_f64(secs.min(86400.0)))),
+                _ => "error: set_var_for <seconds> <name> [text]".into(),
+            },
+            "mcp-policy" => serde_json::to_string(&self.cfg.mcp).unwrap_or_default(),
             "keys" => {
                 let mut v: Vec<String> = self.cfg.keys.iter().map(|k| format!("{:<28} {}", k.keys, k.command)).collect();
                 v.sort();

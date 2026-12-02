@@ -33,6 +33,8 @@ pub struct Config {
     pub autostart: Vec<String>,
     /// System tray (XEMBED): `systray` bar widget or `toggle_systray` popup.
     pub systray: SystrayCfg,
+    /// What the `spider-mcp` server (AI agents) may do.
+    pub mcp: McpCfg,
     /// Rust-only: builds the bar widgets for a screen. Overrides `bar.widgets`.
     #[serde(skip)]
     pub widget_factory: Option<WidgetFactory>,
@@ -92,6 +94,30 @@ impl Default for General {
             wmname: "Spider".into(),
             keep_rendered: Vec::new(),
         }
+    }
+}
+
+/// Policy enforced by `spider-mcp`, the Model Context Protocol server that
+/// lets AI agents (Claude Code…) see and drive Spider.
+#[derive(Deserialize, serde::Serialize, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpCfg {
+    /// Window commands (focus, move, layouts, groups…). `spawn` has its own
+    /// switch; `quit`, `restart` and `reload` are never allowed.
+    pub allow_commands: bool,
+    /// `spawn` runs any shell command: off by default.
+    pub allow_spawn: bool,
+    /// Screenshots of screens and windows.
+    pub allow_screenshots: bool,
+    /// WM_CLASS (class or instance) never captured, e.g. ["discord", "signal"].
+    pub screenshot_exclude: Vec<String>,
+    /// `ask` popups (questions with buttons answered by a click).
+    pub allow_ask: bool,
+}
+
+impl Default for McpCfg {
+    fn default() -> Self {
+        McpCfg { allow_commands: true, allow_spawn: false, allow_screenshots: true, screenshot_exclude: Vec::new(), allow_ask: true }
     }
 }
 
