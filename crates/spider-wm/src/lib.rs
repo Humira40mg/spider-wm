@@ -24,7 +24,9 @@ pub mod command;
 pub mod config;
 pub mod ipc;
 pub mod keys;
+mod keysym_table;
 pub mod layout;
+pub mod tray;
 pub mod wm;
 pub mod xutil;
 

@@ -8,8 +8,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
-/// Copies a canvas to `drawable` at (dx, dy), splitting the upload so each
-/// request stays below the server's maximum request size.
+/// Copies a canvas to `drawable` at (dx, dy).
 pub fn put_canvas(
     conn: &RustConnection,
     drawable: Drawable,
@@ -19,28 +18,48 @@ pub fn put_canvas(
     dx: i16,
     dy: i16,
 ) -> Result<(), x11rb::errors::ConnectionError> {
-    let w = canvas.width();
-    let h = canvas.height();
+    put_canvas_region(conn, drawable, gc, depth, canvas, (0, 0, canvas.width(), canvas.height()), dx, dy)
+}
+
+/// Copies the rectangle `(x, y, w, h)` of a canvas to `drawable`, at
+/// (dx + x, dy + y). The upload is split so that each request stays below
+/// the server's maximum request size.
+#[allow(clippy::too_many_arguments)]
+pub fn put_canvas_region(
+    conn: &RustConnection,
+    drawable: Drawable,
+    gc: u32,
+    depth: u8,
+    canvas: &Canvas,
+    (x, y, w, h): (u32, u32, u32, u32),
+    dx: i16,
+    dy: i16,
+) -> Result<(), x11rb::errors::ConnectionError> {
+    let w = w.min(canvas.width().saturating_sub(x));
+    let h = h.min(canvas.height().saturating_sub(y));
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
     let row_bytes = (w * 4) as usize;
     let max = conn.maximum_request_bytes().saturating_sub(64);
     let rows_per = ((max / row_bytes).max(1) as u32).min(h);
-    let mut y = 0;
-    while y < h {
-        let y1 = (y + rows_per).min(h);
-        let data = canvas.to_bgrx_rows(y, y1);
+    let mut r = 0;
+    while r < h {
+        let r1 = (r + rows_per).min(h);
+        let data = canvas.to_bgrx_region(x, y + r, w, r1 - r);
         conn.put_image(
             ImageFormat::Z_PIXMAP,
             drawable,
             gc,
             w as u16,
-            (y1 - y) as u16,
-            dx,
-            dy + y as i16,
+            (r1 - r) as u16,
+            dx + x as i16,
+            dy + (y + r) as i16,
             0,
             depth,
             &data,
         )?;
-        y = y1;
+        r = r1;
     }
     Ok(())
 }

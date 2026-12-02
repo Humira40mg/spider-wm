@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 pub use decoration::{Decorated, Decoration, PowerLineShape};
 pub use graph::{Graph, GraphSource};
 pub use groupbox::{GroupBox, GroupBoxStyle};
-pub use misc::{AnalogueClock, Image, Separator, Spacer};
+pub use misc::{AnalogueClock, AnimatedImage, Image, Separator, Spacer, Systray};
 pub use spec::WidgetSpec;
 pub use tasklist::TaskList;
 
@@ -93,6 +93,11 @@ pub trait Widget {
     /// Mouse button press. `x` is relative to the widget. Buttons: 1 left,
     /// 2 middle, 3 right, 4/5 scroll up/down.
     fn click(&mut self, _button: u8, _x: f32, _ctx: &DrawCtx) -> Option<WidgetAction> {
+        None
+    }
+    /// Animated widgets return how soon `poll` should run again (the bar is
+    /// otherwise polled twice per second). Only the widget is redrawn.
+    fn next_poll(&self) -> Option<Duration> {
         None
     }
 }

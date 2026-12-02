@@ -191,4 +191,8 @@ impl Widget for Decorated {
     fn click(&mut self, b: u8, x: f32, ctx: &DrawCtx) -> Option<WidgetAction> {
         self.inner.click(b, x - self.padding_x, ctx)
     }
+
+    fn next_poll(&self) -> Option<std::time::Duration> {
+        self.inner.next_poll()
+    }
 }

@@ -31,6 +31,8 @@ pub struct Config {
     pub menus: Vec<MenuCfg>,
     /// Commands run once at startup.
     pub autostart: Vec<String>,
+    /// System tray (XEMBED): `systray` bar widget or `toggle_systray` popup.
+    pub systray: SystrayCfg,
     /// Rust-only: builds the bar widgets for a screen. Overrides `bar.widgets`.
     #[serde(skip)]
     pub widget_factory: Option<WidgetFactory>,
@@ -84,6 +86,41 @@ impl Default for General {
             auto_fullscreen: true,
             group_keys: true,
             wmname: "Spider".into(),
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct SystrayCfg {
+    /// Take the tray selection. Default: only when the bar has a `systray`
+    /// widget (the `toggle_systray` command also starts it on demand).
+    pub enabled: Option<bool>,
+    pub icon_size: u32,
+    /// Space between icons.
+    pub padding: u32,
+    /// Vertical padding of the popup.
+    pub padding_y: u32,
+    /// Popup background (defaults to the theme background).
+    pub background: Option<Color>,
+    /// Popup corner radius.
+    pub radius: f32,
+    pub popup_min_width: u32,
+    /// Distance of the popup from the top-right corner of the usable area.
+    pub popup_margin: i32,
+}
+
+impl Default for SystrayCfg {
+    fn default() -> Self {
+        SystrayCfg {
+            enabled: None,
+            icon_size: 22,
+            padding: 6,
+            padding_y: 10,
+            background: None,
+            radius: 10.0,
+            popup_min_width: 0,
+            popup_margin: 10,
         }
     }
 }

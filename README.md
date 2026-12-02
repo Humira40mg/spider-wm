@@ -14,13 +14,16 @@ Le dépôt contient deux crates :
 ## Fonctionnalités
 
 **Gestion des fenêtres**
-- 12 layouts : `monadtall`, `monadwide`, `max`, `bsp`, `spiral`, `columns`, `matrix`, `ratiotile`, `verticaltile`, `centermaster`, `floating` (+ alias `tile`). Redimensionnables (`grow`, `shrink`, `normalize`, `flip`, `inc_master`…)
+- 12 layouts : `columns` (le vrai `Columns` de Qtile : colonnes redimensionnables, `shuffle_left/right` qui crée une colonne au bord, `toggle_split`), `monadtall`, `monadwide`, `max`, `bsp`, `spiral`, `matrix`, `ratiotile`, `verticaltile`, `centermaster`, `floating` (+ alias `tile`). Redimensionnables (`grow_left/right/up/down`, `normalize`, `flip`, `inc_master`…)
+- Focus et déplacement **directionnels** comme `lazy.layout.left()` : `left`/`right`/`up`/`down`, `shuffle_left`…, d'après la position réelle des fenêtres (tous layouts, fenêtres flottantes comprises)
 - Groupes (espaces de travail) avec règles d'affectation automatique, commandes au premier affichage, échange entre écrans comme dans Qtile
 - Multi-écran (RandR, avec repli Xinerama), une barre par écran
 - Fenêtres flottantes : déplacement et redimensionnement à la souris (`mod+clic gauche` / `mod+clic droit`), centrage, déplacement au clavier, passage d'un écran à l'autre en glissant
 - Plein écran, maximisation, minimisation, urgence (bordure et widget)
 - **Scratchpads** (les `DropDown` de Qtile) qui suivent le groupe courant
 - **Key chords** / modes (`chord resize`, puis `h`/`l`…, `Échap` pour sortir)
+- Tous les noms de touches X11 (`eacute`, `ampersand`, `XF86AudioMute`…) ou directement le caractère (`mod+é`). Les raccourcis `mod+1`…`mod+9` marchent aussi en **AZERTY** (la touche « 1 » donne « & »)
+- **Systray** (XEMBED) : widget `systray` dans la barre, ou popup avec la commande `toggle_systray`
 - Règles (`rules`) : flottant, groupe, taille, centrage par classe, titre ou type de fenêtre
 - EWMH/ICCCM : `_NET_ACTIVE_WINDOW`, `_NET_WM_STATE_FULLSCREEN`, `_NET_CURRENT_DESKTOP`, struts des docks externes (polybar…), `WM_DELETE_WINDOW`, `WM_TAKE_FOCUS`, dialogues et fenêtres transitoires en flottant
 - Rechargement de la config à chaud (`mod+ctrl+r`), erreurs affichées en notification sans planter
@@ -29,12 +32,16 @@ Le dépôt contient deux crates :
 
 **Barre et widgets (`spider-extra`)**
 - Barre flottante ou collée, arrondie, avec dégradé ou bordure, en haut ou en bas
-- Widgets : `groupbox`, `window_name`, `tasklist`, `current_layout`, `window_count`, `chord`, `clock` (avec calendrier au clic), `cpu`, `memory`, `battery`, `volume` (molette, mute, popup avec curseur), `net`, `load`, `thermal`, `backlight`, `disk`, `graph` (CPU/RAM/réseau), `analogue_clock`, `image`, `launcher`, `script` (n'importe quelle commande shell, exécutée en arrière-plan), `text`, `spacer`, `sep`, `quick_exit`
+- Widgets : `groupbox`, `systray`, `animated_image` (GIF animé, en pause sur batterie si voulu), `window_name`, `tasklist`, `current_layout`, `window_count`, `chord`, `clock` (avec calendrier au clic), `cpu`, `memory`, `battery`, `volume` (molette, mute, popup avec curseur), `net`, `load`, `thermal`, `backlight`, `disk`, `graph` (CPU/RAM/réseau), `analogue_clock`, `image` (PNG, JPEG, WebP, SVG), `launcher`, `script` (n'importe quelle commande shell, exécutée en arrière-plan), `text`, `spacer`, `sep`, `quick_exit`
 - **Décorations** façon qtile-extras sur n'importe quel widget : rectangle arrondi, dégradé, contour, soulignement, *powerline* (flèches, arrondis, slashs)
-- **Widgets perso** : en TOML (widget `script`) sans recompiler, ou en Rust via le trait `Widget`
+- **Widgets perso** : en TOML (widget `script`) sans recompiler, ou en Rust via le trait `Widget` (`next_poll()` pour les animations)
+- Redessin partiel : seul le widget qui change est redessiné et envoyé au serveur X (horloge, GIF…), pas toute la barre
 
 **Popups (`spider-extra::popup`)**
-- Toolkit déclaratif : titre, texte (retour à la ligne auto), boutons, rangées de boutons, barre de progression, curseur déplaçable, image PNG, séparateur, zone de dessin libre
+- Toolkit déclaratif : titre, texte (retour à la ligne auto), boutons, rangées de boutons, barre de progression, curseurs **horizontaux ou verticaux**, images (PNG, JPEG, WebP, SVG), séparateur, zone de dessin libre
+- Placement empilé, ou **relatif** comme `PopupRelativeLayout` (`Popup::place(x, y, w, h, item)` en fractions)
+- **Callbacks Rust** (`on_click`, `on_change`) et éléments nommés modifiables pendant que le popup est ouvert (`set_text`, `set_value`… comme `update_controls`), rafraîchissement périodique (`refresh_every`)
+- `hide_on_mouse_leave` : fermeture quand la souris sort
 - Coins réellement arrondis (extension SHAPE, sans compositeur)
 - Navigation clavier (flèches, Tab, Entrée, Échap) et souris (survol, clic, glisser)
 - `Menu` (menus d'alimentation, d'applications…), `Notification` empilées, popups ancrées sous le widget cliqué, délai d'expiration
@@ -42,7 +49,7 @@ Le dépôt contient deux crates :
 
 ## Installation
 
-Il faut Rust ≥ 1.82. Aucune bibliothèque système n'est requise : la crate `x11rb` parle directement le protocole X11, et le rendu se fait en Rust pur avec `tiny-skia` et `fontdue`.
+Il faut Rust ≥ 1.88. Aucune bibliothèque système n'est requise : la crate `x11rb` parle directement le protocole X11, et le rendu se fait en Rust pur avec `tiny-skia` et `fontdue`.
 
 ```bash
 git clone https://github.com/Humira40mg/spider-wm
@@ -188,9 +195,9 @@ Le cœur suit un principe simple : chaque commande modifie le modèle (clients, 
 
 Ce qui existe dans Qtile mais pas encore dans Spider :
 - **Wayland** : Spider ne fonctionne que sous X11.
-- **Systray** (XEMBED) et **StatusNotifierItem** : pas encore de widget.
+- **StatusNotifierItem** (icônes D-Bus des applis récentes) : seul le systray XEMBED est géré.
 - **Démon de notifications D-Bus** : les notifications passent par `spiderctl notify` ou l'API Rust. Spider ne remplace pas encore dunst.
-- Layouts `Plasma`, `TreeTab`, `Stack`, `Slice`, `Zoomy` : non implémentés.
+- Layouts `Plasma`, `TreeTab`, `Stack`, `Slice`, `Zoomy` : non implémentés (l'interface `Layout::arrange_windows` permet maintenant des layouts qui suivent chaque fenêtre).
 - Pas de compositing : opacité et ombres nécessitent un compositeur externe (picom).
 
 ## Tests

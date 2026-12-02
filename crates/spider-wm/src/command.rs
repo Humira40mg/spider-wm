@@ -1,6 +1,26 @@
 //! Spider commands — the equivalent of Qtile's `lazy.*` calls. They are used
 //! by key bindings, widgets, menus and `spiderctl`.
 
+/// Direction for `focus_left`, `shuffle_up`…
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Dir {
+    pub fn name(self) -> &'static str {
+        match self {
+            Dir::Left => "left",
+            Dir::Right => "right",
+            Dir::Up => "up",
+            Dir::Down => "down",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Spawn(String),
@@ -10,6 +30,10 @@ pub enum Cmd {
     FocusPrev,
     FocusWindow(u32),
     FocusUrgent,
+    /// Focus the nearest window in a direction (lazy.layout.left()…).
+    FocusDir(Dir),
+    /// Move the window in a direction (lazy.layout.shuffle_left()…).
+    ShuffleDir(Dir),
     ShuffleNext,
     ShufflePrev,
     SwapMaster,
@@ -42,6 +66,8 @@ pub enum Cmd {
     Chord(String),
     ChordExit,
     ToggleBar,
+    /// Shows/hides the system tray icons in a popup.
+    ToggleSystray,
     Notify(String, String),
     Popup(String),
     ClosePopups,
@@ -60,6 +86,10 @@ pub const HELP: &[(&str, &str, &str)] = &[
     ("focus_next / focus_prev", "", "cycle focus in the group"),
     ("focus_window", "<id>", "focus a window by id"),
     ("focus_urgent", "", "jump to the urgent window"),
+    ("focus_left / focus_right / focus_up / focus_down", "", "focus the nearest window in that direction"),
+    ("shuffle_left / shuffle_right / shuffle_up / shuffle_down", "", "move the window in that direction"),
+    ("grow_left / grow_right / grow_up / grow_down", "", "resize towards a direction"),
+    ("toggle_split", "", "columns: stack/unstack the focused column"),
     ("shuffle_next / shuffle_prev", "", "move the window in the layout order"),
     ("swap_master", "", "swap focused window with the master"),
     ("next_layout / prev_layout", "", "cycle layouts"),
@@ -84,6 +114,7 @@ pub const HELP: &[(&str, &str, &str)] = &[
     ("chord", "<mode>", "enter a key chord / mode"),
     ("chord_exit", "", "leave the current mode"),
     ("toggle_bar", "", "hide/show the bar on the current screen"),
+    ("toggle_systray", "", "show/hide the system tray icons in a popup"),
     ("notify", "<title>[|<body>]", "show a notification"),
     ("popup", "<text>", "show a simple text popup"),
     ("close_popups", "", "close every popup"),
@@ -114,18 +145,27 @@ impl Cmd {
             "spawn" | "exec" => Cmd::Spawn(need("a command")?),
             "kill" | "close" => Cmd::Kill,
             "kill_window" => Cmd::KillWindow(num("a window id")?),
-            "focus_next" | "focus_down" => Cmd::FocusNext,
-            "focus_prev" | "focus_up" => Cmd::FocusPrev,
+            "focus_next" => Cmd::FocusNext,
+            "focus_prev" => Cmd::FocusPrev,
+            "focus_left" | "left" => Cmd::FocusDir(Dir::Left),
+            "focus_right" | "right" => Cmd::FocusDir(Dir::Right),
+            "focus_up" | "up" => Cmd::FocusDir(Dir::Up),
+            "focus_down" | "down" => Cmd::FocusDir(Dir::Down),
             "focus_window" => Cmd::FocusWindow(num("a window id")?),
             "focus_urgent" => Cmd::FocusUrgent,
-            "shuffle_next" | "shuffle_down" => Cmd::ShuffleNext,
-            "shuffle_prev" | "shuffle_up" => Cmd::ShufflePrev,
+            "shuffle_next" => Cmd::ShuffleNext,
+            "shuffle_prev" => Cmd::ShufflePrev,
+            "shuffle_left" => Cmd::ShuffleDir(Dir::Left),
+            "shuffle_right" => Cmd::ShuffleDir(Dir::Right),
+            "shuffle_up" => Cmd::ShuffleDir(Dir::Up),
+            "shuffle_down" => Cmd::ShuffleDir(Dir::Down),
             "swap_master" | "swap_main" => Cmd::SwapMaster,
             "next_layout" => Cmd::NextLayout,
             "prev_layout" => Cmd::PrevLayout,
             "set_layout" => Cmd::SetLayout(need("a layout name")?),
             "grow" | "shrink" | "normalize" | "flip" | "maximize" | "inc_master" | "dec_master" | "grow_main"
-            | "shrink_main" | "inc_columns" | "dec_columns" | "reset" => Cmd::Layout(name.to_string()),
+            | "shrink_main" | "inc_columns" | "dec_columns" | "reset" | "grow_left" | "grow_right" | "grow_up"
+            | "grow_down" | "toggle_split" => Cmd::Layout(name.to_string()),
             "layout" => Cmd::Layout(need("a layout command")?),
             "toggle_floating" => Cmd::ToggleFloating,
             "toggle_fullscreen" => Cmd::ToggleFullscreen,
@@ -157,6 +197,7 @@ impl Cmd {
             "chord" | "mode" => Cmd::Chord(need("a mode name")?),
             "chord_exit" | "mode_exit" => Cmd::ChordExit,
             "toggle_bar" | "hide_show_bar" => Cmd::ToggleBar,
+            "toggle_systray" | "systray" => Cmd::ToggleSystray,
             "notify" => {
                 let a = need("a title")?;
                 let (t, b) = a.split_once('|').unwrap_or((&a, ""));
@@ -180,6 +221,9 @@ mod tests {
         assert_eq!(Cmd::parse("spawn alacritty -e htop"), Ok(Cmd::Spawn("alacritty -e htop".into())));
         assert_eq!(Cmd::parse("to_group 3"), Ok(Cmd::ToGroup("3".into())));
         assert_eq!(Cmd::parse("grow"), Ok(Cmd::Layout("grow".into())));
+        assert_eq!(Cmd::parse("left"), Ok(Cmd::FocusDir(Dir::Left)));
+        assert_eq!(Cmd::parse("shuffle_down"), Ok(Cmd::ShuffleDir(Dir::Down)));
+        assert_eq!(Cmd::parse("grow_up"), Ok(Cmd::Layout("grow_up".into())));
         assert_eq!(Cmd::parse("float_move -10 20"), Ok(Cmd::FloatMove(-10, 20)));
         assert_eq!(Cmd::parse("notify Hi | there"), Ok(Cmd::Notify("Hi".into(), "there".into())));
         assert!(matches!(Cmd::parse("next_layout ; notify x"), Ok(Cmd::Chain(v)) if v.len() == 2));

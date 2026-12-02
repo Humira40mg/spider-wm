@@ -8,7 +8,7 @@ edition = "2021"
 license = "MIT"
 authors = ["Spider contributors"]
 repository = "https://github.com/Humira40mg/spider-wm"
-rust-version = "1.82"
+rust-version = "1.88"
 
 [profile.release]
 lto = "thin"

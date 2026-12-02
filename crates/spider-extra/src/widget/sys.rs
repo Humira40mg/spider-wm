@@ -67,6 +67,20 @@ pub fn battery(name: Option<&str>) -> Option<Battery> {
     Some(Battery { percent, status })
 }
 
+/// True when the machine runs on mains power (or has no battery).
+pub fn on_ac_power() -> bool {
+    let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") else { return true };
+    for e in rd.flatten() {
+        let t = std::fs::read_to_string(e.path().join("type")).unwrap_or_default();
+        if matches!(t.trim(), "Mains" | "USB") {
+            if let Ok(o) = std::fs::read_to_string(e.path().join("online")) {
+                return o.trim() == "1";
+            }
+        }
+    }
+    true
+}
+
 /// Network throughput tracker (`/proc/net/dev`).
 #[derive(Default)]
 pub struct NetStat {

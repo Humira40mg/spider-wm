@@ -17,6 +17,10 @@ pub struct WmState {
     pub windows: Vec<WindowInfo>,
     /// Active key chord / mode, if any.
     pub chord: Option<String>,
+    /// Number of system tray icons (for the `systray` widget).
+    pub tray_icons: usize,
+    pub tray_icon_size: u32,
+    pub tray_padding: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
