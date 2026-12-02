@@ -327,7 +327,7 @@ impl Canvas {
         let data = self.pixmap.data();
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for row in y as usize..(y + h) as usize {
-            for px in data[(row * cw + x as usize) * 4..(row * cw + (x + w) as usize) * 4].chunks_exact(4) {
+            for px in data[(row * cw + x as usize) * 4..(row * cw + (x + w) as usize) * 4].as_chunks::<4>().0 {
                 out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
         }
@@ -340,7 +340,7 @@ impl Canvas {
         let w = self.width() as usize;
         let src = &self.pixmap.data()[y0 as usize * w * 4..y1 as usize * w * 4];
         let mut out = Vec::with_capacity(src.len());
-        for px in src.chunks_exact(4) {
+        for px in src.as_chunks::<4>().0 {
             out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
         out
