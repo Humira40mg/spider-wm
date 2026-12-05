@@ -5,7 +5,7 @@
 //! place where the bar and every built-in widget live, so that writing your own
 //! widget uses exactly the same API as the built-in ones.
 //!
-//! * [`draw`]: a small software canvas (tiny-skia) with fast text rendering (fontdue).
+//! * [`draw`]: a small software canvas (tiny-skia) with text rendering (ttf-parser + tiny-skia, glyph cache).
 //! * [`widget`]: the [`widget::Widget`] trait, built-in widgets and decorations.
 //! * [`bar`]: lays widgets out in a bar and renders it.
 //! * [`popup`]: a declarative popup toolkit (text, buttons, sliders, progress

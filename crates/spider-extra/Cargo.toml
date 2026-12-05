@@ -13,10 +13,10 @@ readme = "../../README.md"
 [dependencies]
 chrono = "0.4.45"
 fontdb = "0.24.0"
-fontdue = "0.9.5"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 libc = "0.2.191"
 resvg = { version = "0.50", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 tiny-skia = "0.12.0"
+ttf-parser = "0.25.1"
 x11rb = { version = "0.14.0", features = ["shape"] }

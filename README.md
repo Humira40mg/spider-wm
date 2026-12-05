@@ -176,7 +176,7 @@ spiderctl popup-json '{"title":"Backup","progress":0.6,"position":"bottom_right"
 `spider-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server: it lets an agent such as Claude Code look at your desktop and act on it, through Spider's IPC socket.
 
 ```bash
-claude mcp add spider -- spider-mcp
+claude mcp add spiderWM -- spider-mcp
 ```
 
 | Tool | What it does |

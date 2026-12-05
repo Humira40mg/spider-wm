@@ -1,4 +1,4 @@
-//! Software canvas: shapes via tiny-skia, text via fontdue.
+//! Software canvas: shapes via tiny-skia, text via ttf-parser outlines (see `font`).
 
 use crate::color::Color;
 use crate::font::{font_set, FontSet};

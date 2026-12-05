@@ -26,7 +26,7 @@ fn usage() {
            spiderctl notify \"Build done\" \"cargo finished in 12s\"\n  \
            spiderctl popup-json '{{\"title\":\"Hi\",\"buttons\":[{{\"label\":\"OK\",\"command\":\"close_popups\"}}]}}'\n  \
            spiderctl ask '{{\"question\":\"Reboot now?\",\"buttons\":[\"Yes\",\"No\"],\"timeout\":60}}'\n\n\
-         AI agents: `spider-mcp` is a Model Context Protocol server (claude mcp add spider -- spider-mcp)."
+         AI agents: `spider-mcp` is a Model Context Protocol server (claude mcp add spiderWM -- spider-mcp)."
     );
 }
 

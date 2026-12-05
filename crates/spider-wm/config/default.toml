@@ -374,7 +374,7 @@ entries = [
 
 # -------------------------------------------------------------------- mcp
 # `spider-mcp` lets AI agents (Claude Code…) see and drive Spider through the
-# Model Context Protocol:  claude mcp add spider -- spider-mcp
+# Model Context Protocol:  claude mcp add spiderWM -- spider-mcp
 [mcp]
 allow_commands = true           # focus, move, layouts, groups… (never quit/restart/reload)
 allow_spawn = false             # `spawn` runs any shell command
