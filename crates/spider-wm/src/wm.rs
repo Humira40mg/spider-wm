@@ -105,10 +105,71 @@ pub struct Screen {
     last_stack: Vec<Window>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum DragKind {
     Move,
-    Resize,
+    /// Edges being dragged on each axis: -1 = left/top, 1 = right/bottom,
+    /// 0 = that axis keeps its size.
+    Resize(i8, i8),
+}
+
+const MIN_FLOAT_W: i32 = 40;
+const MIN_FLOAT_H: i32 = 30;
+
+/// Which edges a resize grabs, from where the pointer is in the window:
+/// the outer thirds pick that side (corners and edges), the middle third
+/// leaves the axis alone. From the very centre, the nearest corner wins.
+fn resize_edges(r: Rect, px: i32, py: i32) -> (i8, i8) {
+    let zone = |p: i32, start: i32, len: u32| {
+        let t = (p - start) as f32 / len.max(1) as f32;
+        if t < 1.0 / 3.0 {
+            -1
+        } else if t > 2.0 / 3.0 {
+            1
+        } else {
+            0
+        }
+    };
+    let (ex, ey) = (zone(px, r.x, r.w), zone(py, r.y, r.h));
+    if ex == 0 && ey == 0 {
+        let half = |p: i32, start: i32, len: u32| if p < start + len as i32 / 2 { -1 } else { 1 };
+        return (half(px, r.x, r.w), half(py, r.y, r.h));
+    }
+    (ex, ey)
+}
+
+/// `start` resized by a pointer move of (dx, dy) on the grabbed edges;
+/// the opposite edges stay where they were.
+fn resized(start: Rect, (ex, ey): (i8, i8), dx: i32, dy: i32) -> Rect {
+    let axis = |pos: i32, len: u32, edge: i8, d: i32, min: i32| -> (i32, u32) {
+        let len = len as i32;
+        match edge {
+            1 => (pos, (len + d).max(min) as u32),
+            -1 => {
+                let l = (len - d).max(min);
+                (pos + len - l, l as u32)
+            }
+            _ => (pos, len as u32),
+        }
+    };
+    let (x, w) = axis(start.x, start.w, ex, dx, MIN_FLOAT_W);
+    let (y, h) = axis(start.y, start.h, ey, dy, MIN_FLOAT_H);
+    Rect::new(x, y, w, h)
+}
+
+/// X cursor-font glyph shown while dragging.
+fn drag_cursor_glyph(kind: DragKind) -> u16 {
+    match kind {
+        DragKind::Move => 52,            // XC_fleur
+        DragKind::Resize(-1, -1) => 134, // XC_top_left_corner
+        DragKind::Resize(1, -1) => 136,  // XC_top_right_corner
+        DragKind::Resize(-1, 1) => 12,   // XC_bottom_left_corner
+        DragKind::Resize(1, 1) => 14,    // XC_bottom_right_corner
+        DragKind::Resize(-1, 0) => 70,   // XC_left_side
+        DragKind::Resize(1, 0) => 96,    // XC_right_side
+        DragKind::Resize(0, -1) => 138,  // XC_top_side
+        _ => 16,                         // XC_bottom_side
+    }
 }
 
 struct Drag {
@@ -260,6 +321,21 @@ impl Wm {
             c.change_property32(PropMode::REPLACE, w, a._NET_SUPPORTING_WM_CHECK, AtomEnum::WINDOW, &[self.check_win])?;
         }
         c.change_property8(PropMode::REPLACE, self.check_win, a._NET_WM_NAME, a.UTF8_STRING, self.cfg.general.wmname.as_bytes())?;
+        Ok(())
+    }
+
+    /// Shows a cursor matching the drag on the active button grab.
+    fn set_drag_cursor(&self, kind: DragKind, time: Timestamp) -> R<()> {
+        let font = self.conn.generate_id()?;
+        self.conn.open_font(font, b"cursor")?;
+        let cursor = self.conn.generate_id()?;
+        let glyph = drag_cursor_glyph(kind);
+        self.conn.create_glyph_cursor(cursor, font, font, glyph, glyph + 1, 0, 0, 0, 0xffff, 0xffff, 0xffff)?;
+        let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON_MOTION;
+        self.conn.change_active_pointer_grab(cursor, time, mask)?;
+        // The server keeps the cursor alive while the grab uses it.
+        self.conn.free_cursor(cursor)?;
+        self.conn.close_font(font)?;
         Ok(())
     }
 
@@ -1464,7 +1540,7 @@ impl Wm {
             if let Some(c) = self.clients.get_mut(&w) {
                 c.float_geom = match kind {
                     DragKind::Move => Rect::new(s.x + dx, s.y + dy, s.w, s.h),
-                    DragKind::Resize => Rect::new(s.x, s.y, (s.w as i32 + dx).max(40) as u32, (s.h as i32 + dy).max(30) as u32),
+                    DragKind::Resize(ex, ey) => resized(s, (ex, ey), dx, dy),
                 };
                 let g = c.float_geom;
                 let b = self.cfg.general.border_width;
@@ -1515,7 +1591,6 @@ impl Wm {
                     self.focus_window(w);
                     match action.as_str() {
                         "move" | "resize" => {
-                            let kind = if action == "move" { DragKind::Move } else { DragKind::Resize };
                             let c = self.clients.get_mut(&w).unwrap();
                             if c.fullscreen {
                                 return Ok(());
@@ -1529,9 +1604,17 @@ impl Wm {
                             }
                             c.maximized = false;
                             let start = c.float_geom;
+                            let (px, py) = (e.root_x as i32, e.root_y as i32);
+                            let kind = if action == "move" {
+                                DragKind::Move
+                            } else {
+                                let (ex, ey) = resize_edges(start, px, py);
+                                DragKind::Resize(ex, ey)
+                            };
                             self.float_stack.retain(|&x| x != w);
                             self.float_stack.push(w);
-                            self.drag = Some(Drag { win: w, kind, ptr: (e.root_x as i32, e.root_y as i32), start });
+                            self.drag = Some(Drag { win: w, kind, ptr: (px, py), start });
+                            let _ = self.set_drag_cursor(kind, e.time);
                             self.refresh()?;
                         }
                         cmd => {
@@ -2486,5 +2569,41 @@ pub fn spawn(cmd: &str) {
             });
         }
         Err(e) => log!("spawn `{cmd}` failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    const R: Rect = Rect { x: 100, y: 100, w: 300, h: 300 };
+
+    #[test]
+    fn edges_follow_pointer() {
+        assert_eq!(resize_edges(R, 110, 110), (-1, -1));
+        assert_eq!(resize_edges(R, 390, 110), (1, -1));
+        assert_eq!(resize_edges(R, 110, 390), (-1, 1));
+        assert_eq!(resize_edges(R, 390, 390), (1, 1));
+        assert_eq!(resize_edges(R, 110, 250), (-1, 0));
+        assert_eq!(resize_edges(R, 250, 110), (0, -1));
+        assert_eq!(resize_edges(R, 390, 250), (1, 0));
+        assert_eq!(resize_edges(R, 250, 390), (0, 1));
+        // Centre: nearest corner.
+        assert_eq!(resize_edges(R, 240, 240), (-1, -1));
+        assert_eq!(resize_edges(R, 260, 260), (1, 1));
+    }
+
+    #[test]
+    fn opposite_edges_stay_put() {
+        // Top-left: drag up-left by 50, bottom-right corner stays at (400, 400).
+        let r = resized(R, (-1, -1), -50, -50);
+        assert_eq!((r.x, r.y, r.w, r.h), (50, 50, 350, 350));
+        // Right edge only: height untouched.
+        let r = resized(R, (1, 0), 20, 99);
+        assert_eq!((r.x, r.y, r.w, r.h), (100, 100, 320, 300));
+        // Shrinking past the minimum keeps the right/bottom edges fixed.
+        let r = resized(R, (-1, -1), 1000, 1000);
+        assert_eq!((r.x + r.w as i32, r.y + r.h as i32), (400, 400));
+        assert_eq!((r.w, r.h), (MIN_FLOAT_W as u32, MIN_FLOAT_H as u32));
     }
 }

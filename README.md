@@ -18,7 +18,7 @@ The repository contains two crates:
 - **Directional** focus and movement like `lazy.layout.left()`: `left`/`right`/`up`/`down`, `shuffle_left`…, based on the actual window positions (every layout, floating windows included)
 - Groups (workspaces) with automatic assignment rules, spawn-on-first-show commands, and swapping between screens like Qtile
 - Multi-monitor (RandR, with Xinerama fallback), one bar per screen
-- Floating windows: move and resize with the mouse (`mod+left click` / `mod+right click`), centering, keyboard movement, drag across screens
+- Floating windows: move and resize with the mouse (`mod+left click` / `mod+right click`; resizing grabs the corner or edge nearest the pointer), centering, keyboard movement, drag across screens
 - Fullscreen, maximize, minimize, urgency (border and widget)
 - **Scratchpads** (Qtile's `DropDown`) that follow the current group
 - **Key chords** / modes (`chord resize`, then `h`/`l`…, `Escape` to leave)
