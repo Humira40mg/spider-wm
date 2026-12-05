@@ -7,7 +7,7 @@
 //! section of the configuration (`McpCfg`), read from the running WM.
 //!
 //! ```bash
-//! claude mcp add spider -- spider-mcp
+//! claude mcp add spiderWM -- spider-mcp
 //! ```
 
 use crate::command::Cmd;
@@ -17,14 +17,14 @@ use std::io::{BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-const SERVER_NAME: &str = "spider-wm";
+const SERVER_NAME: &str = "spiderWM";
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 /// Longest edge of returned screenshots (larger images are downscaled).
 const DEFAULT_MAX_SIZE: u32 = 1568;
 /// How long `set_status` texts stay in the bar by default.
 const DEFAULT_STATUS_SECONDS: f64 = 10.0;
 
-const INSTRUCTIONS: &str = "Spider is the user's tiling X11 window manager (Qtile-like). \
+const INSTRUCTIONS: &str = "SpiderWM (Spider Window Manager) is the user's tiling X11 window manager (Qtile-like). \
 Windows live in groups (workspaces); each screen shows one group. \
 Read the state (get_state, list_windows) before acting, and avoid stealing the user's focus unless asked. \
 Use `ask` to get a decision from the user on their desktop, `notify` to report, \
