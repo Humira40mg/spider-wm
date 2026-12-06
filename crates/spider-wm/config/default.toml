@@ -20,6 +20,10 @@ focus_follows_mouse = true
 cursor_warp = false
 bring_front_click = true
 auto_fullscreen = true
+# Apps asking to be activated / new windows on another screen:
+#   smart  = focus only on the group of the focused screen, else mark urgent
+#   focus  = always switch to them   urgent = only mark urgent   never = ignore
+focus_on_window_activation = "smart"
 group_keys = true               # mod+N / mod+shift+N for every group
                                 # (also works on AZERTY: the "1" key gives "&")
 wmname = "Spider"
