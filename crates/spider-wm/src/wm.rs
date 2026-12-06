@@ -6,7 +6,7 @@
 //! value actually changes, so `refresh` is cheap.
 
 use crate::command::{Cmd, Dir};
-use crate::config::Config;
+use crate::config::{Activation, Config};
 use crate::ipc::Ipc;
 use crate::keys::{self, KeyMap};
 use crate::layout::{self, Layout};
@@ -937,8 +937,13 @@ impl Wm {
         let pos = g.focus.and_then(|f| g.windows.iter().position(|&x| x == f)).map(|p| p + 1).unwrap_or(g.windows.len());
         g.windows.insert(pos, w);
         self.set_desktop_prop(w, group)?;
-        if self.groups[group].screen.is_some() {
+        let steal = self.cfg.general.focus_on_window_activation == Activation::Focus;
+        if self.groups[group].screen == Some(self.current_screen) || (steal && self.groups[group].screen.is_some()) {
             self.focus_window(w);
+        } else if self.groups[group].screen.is_some() {
+            // Shown on another screen: focused there, but the user stays
+            // on their screen.
+            self.set_group_focus(w);
         } else {
             let g = &mut self.groups[group];
             g.focus.get_or_insert(w);
@@ -1704,7 +1709,7 @@ impl Wm {
         let a = &self.atoms;
         let d = e.data.as_data32();
         if e.type_ == a._NET_ACTIVE_WINDOW && self.clients.contains_key(&e.window) {
-            self.activate(e.window)?;
+            self.on_activation_request(e.window, d[0])?;
         } else if e.type_ == a._NET_WM_STATE && self.clients.contains_key(&e.window) {
             for prop in [d[1], d[2]] {
                 let c = self.clients.get_mut(&e.window).unwrap();
@@ -1744,18 +1749,49 @@ impl Wm {
     // ------------------------------------------------------------------
 
     fn focus_window(&mut self, w: Window) {
-        let Some(c) = self.clients.get(&w) else { return };
-        let gi = c.group;
+        if let Some(si) = self.set_group_focus(w) {
+            self.current_screen = si;
+        }
+    }
+
+    /// Makes `w` its group's focused window without changing the focused
+    /// screen; returns the screen showing that group.
+    fn set_group_focus(&mut self, w: Window) -> Option<usize> {
+        let gi = self.clients.get(&w)?.group;
         if gi == SCRATCH {
-            return;
+            return None;
         }
         let g = &mut self.groups[gi];
         g.focus = Some(w);
         g.history.retain(|&x| x != w);
         g.history.push(w);
-        if let Some(si) = g.screen {
-            self.current_screen = si;
+        g.screen
+    }
+
+    /// `_NET_ACTIVE_WINDOW` from a client, following
+    /// `general.focus_on_window_activation`. Pagers (source 2: rofi's
+    /// window switcher…) act for the user and are always obeyed.
+    fn on_activation_request(&mut self, w: Window, source: u32) -> R<()> {
+        let Some(c) = self.clients.get(&w) else { return Ok(()) };
+        let on_current = c.group == SCRATCH || self.groups[c.group].screen == Some(self.current_screen);
+        let focus = source == 2
+            || match self.cfg.general.focus_on_window_activation {
+                Activation::Focus => true,
+                Activation::Smart => on_current,
+                Activation::Urgent | Activation::Never => false,
+            };
+        if focus {
+            return self.activate(w);
         }
+        if self.cfg.general.focus_on_window_activation != Activation::Never && self.x_focus != Some(w) {
+            debug!("activation of {w:#x} refused: marked urgent");
+            if let Some(c) = self.clients.get_mut(&w) {
+                c.urgent = true;
+            }
+            self.bars_dirty = true;
+            return self.refresh();
+        }
+        Ok(())
     }
 
     /// Brings a window into view (switching group if needed) and focuses it.

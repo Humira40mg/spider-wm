@@ -71,6 +71,26 @@ pub struct General {
     /// must keep rendering while hidden: instead of being unmapped (Iconic),
     /// they stay mapped off-screen (games, 3D viewports captured by tools…).
     pub keep_rendered: Vec<String>,
+    /// What to do when an application asks to be activated
+    /// (`_NET_ACTIVE_WINDOW`) or a new window opens on another screen.
+    pub focus_on_window_activation: Activation,
+}
+
+/// `general.focus_on_window_activation`, as in Qtile.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Activation {
+    /// Always switch to the window (may change group or screen).
+    Focus,
+    /// Focus it only when it is on the group shown on the focused screen;
+    /// otherwise mark it urgent. New windows never move the focus to
+    /// another screen.
+    #[default]
+    Smart,
+    /// Never focus it; mark it urgent.
+    Urgent,
+    /// Ignore the request.
+    Never,
 }
 
 impl Default for General {
@@ -93,6 +113,7 @@ impl Default for General {
             group_keys: true,
             wmname: "Spider".into(),
             keep_rendered: Vec::new(),
+            focus_on_window_activation: Activation::Smart,
         }
     }
 }
