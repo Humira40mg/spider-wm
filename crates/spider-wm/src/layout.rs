@@ -36,6 +36,18 @@ pub trait Layout {
         self.arrange(wins.len(), area, f)
     }
 
+    /// Moves the border between two adjacent tiled windows, `a` (left or
+    /// above) and `b`, to `pos`: an x coordinate for a `vertical` border, a
+    /// y coordinate otherwise (mouse drag in the gap). `area` is the one
+    /// given to `arrange_windows`. Returns true when the layout changed.
+    fn move_border(&mut self, _wins: &[u32], _area: Rect, _a: u32, _b: u32, _vertical: bool, _pos: i32) -> bool {
+        false
+    }
+    /// Whether `move_border` is implemented (the gap shows a resize cursor).
+    fn draggable_borders(&self) -> bool {
+        false
+    }
+
     /// Window-aware command (see `command`). Returns true when handled.
     fn window_command(&mut self, cmd: &str, focus: Option<u32>, wins: &[u32]) -> bool {
         let f = focus.and_then(|f| wins.iter().position(|&w| w == f)).unwrap_or(0);
@@ -86,6 +98,30 @@ fn split(len: u32, weights: &[f32]) -> Vec<(i32, u32)> {
         prev = end;
     }
     out
+}
+
+/// Smallest size a window gets when its border is dragged.
+const MIN_TILE_PX: f32 = 60.0;
+
+/// Moves the border after element `i` of `weights` (laid out by `split` over
+/// `len` pixels) to `off` pixels from the start. Only `i` and `i + 1` change,
+/// so the other borders stay where they are.
+fn set_border(weights: &mut [f32], i: usize, len: u32, off: i32) -> bool {
+    if i + 1 >= weights.len() {
+        return false;
+    }
+    let total: f32 = weights.iter().sum::<f32>().max(0.0001);
+    let pair = weights[i] + weights[i + 1];
+    let start = len as f32 * weights[..i].iter().sum::<f32>() / total;
+    let span = len as f32 * pair / total;
+    if span < 2.0 * MIN_TILE_PX {
+        return false;
+    }
+    let min = MIN_TILE_PX / span;
+    let t = ((off as f32 - start) / span).clamp(min, 1.0 - min);
+    weights[i] = pair * t;
+    weights[i + 1] = pair * (1.0 - t);
+    true
 }
 
 fn even(n: usize) -> Vec<f32> {
@@ -162,6 +198,37 @@ impl Layout for MasterStack {
             }
         }
         Arrangement { rects: rects.into_iter().map(|r| gap(r, self.margin)).collect(), ..Default::default() }
+    }
+
+    fn draggable_borders(&self) -> bool {
+        true
+    }
+    fn move_border(&mut self, wins: &[u32], area: Rect, a: u32, b: u32, vertical: bool, pos: i32) -> bool {
+        let n = wins.len();
+        let (Some(ia), Some(ib)) = (wins.iter().position(|&w| w == a), wins.iter().position(|&w| w == b)) else {
+            return false;
+        };
+        let nm = self.nmaster.min(n);
+        // The master/stack border runs along the main axis.
+        let main = vertical != self.wide;
+        let (main_start, main_len, cross_start, cross_len) =
+            if self.wide { (area.y, area.h, area.x, area.w) } else { (area.x, area.w, area.y, area.h) };
+        if main {
+            if (ia < nm) == (ib < nm) || nm == 0 || nm == n {
+                return false;
+            }
+            let frac = (pos - main_start) as f32 / main_len.max(1) as f32;
+            self.ratio = (if self.flip { 1.0 - frac } else { frac }).clamp(0.1, 0.9);
+            return true;
+        }
+        if ib != ia + 1 || (ia < nm) != (ib < nm) {
+            return false;
+        }
+        if self.weights.len() < n {
+            self.weights.resize(n, 1.0);
+        }
+        let (start, end) = if ia < nm { (0, nm) } else { (nm, n) };
+        set_border(&mut self.weights[start..end], ia - start, cross_len, pos - cross_start)
     }
 
     fn command(&mut self, cmd: &str, focus: usize, n: usize) -> bool {
@@ -386,6 +453,30 @@ impl Layout for Columns {
             rects: wins.iter().map(|w| gap(by_win[w], self.margin)).collect(),
             only_focused: self.cols.iter().any(|c| !c.split && c.wins.len() > 1),
             floating: false,
+        }
+    }
+
+    fn draggable_borders(&self) -> bool {
+        true
+    }
+    fn move_border(&mut self, wins: &[u32], area: Rect, a: u32, b: u32, vertical: bool, pos: i32) -> bool {
+        self.sync(wins, None);
+        let (Some((ca, wa)), Some((cb, wb))) = (self.find(a), self.find(b)) else {
+            return false;
+        };
+        if vertical {
+            if cb != ca + 1 {
+                return false;
+            }
+            let mut w: Vec<f32> = self.cols.iter().map(|c| c.width).collect();
+            let moved = set_border(&mut w, ca, area.w, pos - area.x);
+            self.cols.iter_mut().zip(w).for_each(|(c, w)| c.width = w);
+            moved
+        } else {
+            if ca != cb || wb != wa + 1 || !self.cols[ca].split {
+                return false;
+            }
+            set_border(&mut self.cols[ca].heights, wa, area.h, pos - area.y)
         }
     }
 
@@ -756,6 +847,48 @@ mod tests {
         let a = l.arrange_windows(&[1, 2, 3], area, Some(3));
         assert!(a.only_focused);
         assert_eq!(a.rects[1], a.rects[2]);
+    }
+
+    #[test]
+    fn drag_borders_columns() {
+        let mut l = Columns::new(0, 2);
+        let wins = [1, 2, 3];
+        l.arrange_windows(&[1], AREA, Some(1));
+        l.arrange_windows(&[1, 2], AREA, Some(2));
+        l.arrange_windows(&wins, AREA, Some(2));
+        // Column border to x = 700.
+        assert!(l.move_border(&wins, AREA, 1, 2, true, 700));
+        let r = l.arrange_windows(&wins, AREA, Some(1)).rects;
+        assert_eq!((r[0].w, r[1].x), (700, 700));
+        // Border inside the right column to y = 150; widths unchanged.
+        assert!(l.move_border(&wins, AREA, 2, 3, false, 150));
+        let r = l.arrange_windows(&wins, AREA, Some(1)).rects;
+        assert_eq!((r[1].h, r[2].y, r[2].h, r[0].w), (150, 150, 450, 700));
+        // Clamped so no window gets smaller than MIN_TILE_PX.
+        assert!(l.move_border(&wins, AREA, 1, 2, true, 5000));
+        let r = l.arrange_windows(&wins, AREA, Some(1)).rects;
+        assert_eq!(r[1].w, MIN_TILE_PX as u32);
+        // Not adjacent / wrong axis: ignored.
+        assert!(!l.move_border(&wins, AREA, 1, 3, false, 300));
+    }
+
+    #[test]
+    fn drag_borders_monadtall() {
+        let mut l = from_spec(&spec("monadtall"), 0).unwrap();
+        let wins = [1, 2, 3, 4];
+        assert!(l.move_border(&wins, AREA, 1, 2, true, 300));
+        let r = l.arrange_windows(&wins, AREA, Some(1)).rects;
+        assert_eq!((r[0].w, r[1].x), (300, 300));
+        // Inside the stack: only 2 and 3 change, 4 stays put.
+        let before = r[3];
+        assert!(l.move_border(&wins, AREA, 2, 3, false, 100));
+        let r = l.arrange_windows(&wins, AREA, Some(1)).rects;
+        assert_eq!((r[1].h, r[2].y, r[3]), (100, 100, before));
+        // Flipped: the master is on the right, the border still follows the pointer.
+        l.command("flip", 0, 4);
+        assert!(l.move_border(&wins, AREA, 2, 1, true, 400));
+        let r = l.arrange_windows(&wins, AREA, Some(1)).rects;
+        assert_eq!(r[0].x, 400);
     }
 
     #[test]

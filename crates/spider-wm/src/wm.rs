@@ -179,6 +179,53 @@ struct Drag {
     start: Rect,
 }
 
+/// Dragging the gap between two tiled windows (`a` left of / above `b`).
+struct BorderDrag {
+    screen: usize,
+    a: Window,
+    b: Window,
+    vertical: bool,
+    /// Pointer coordinate on the drag axis when the drag started.
+    ptr: i32,
+    /// Border position (middle of the gap) when the drag started.
+    start: i32,
+}
+
+/// Widest gap that can be grabbed to move a tiled border.
+const MAX_GRAB_GAP: i32 = 64;
+
+/// The border between two tiled windows whose gap contains (x, y):
+/// `(a, b, vertical, middle of the gap)`, `a` being left of or above `b`.
+/// `wins` holds outer geometries (borders included).
+fn border_at(wins: &[(Window, Rect)], x: i32, y: i32) -> Option<(Window, Window, bool, i32)> {
+    let mut best: Option<(i32, (Window, Window, bool, i32))> = None;
+    let mut consider = |gap: i32, hit: (Window, Window, bool, i32)| {
+        if best.is_none_or(|(g, _)| gap < g) {
+            best = Some((gap, hit));
+        }
+    };
+    for &(a, ra) in wins {
+        for &(b, rb) in wins {
+            if a == b {
+                continue;
+            }
+            let in_rows = ra.y <= y && y < ra.bottom() && rb.y <= y && y < rb.bottom();
+            if in_rows && ra.right() <= x && x <= rb.x && rb.x - ra.right() <= MAX_GRAB_GAP {
+                consider(rb.x - ra.right(), (a, b, true, (ra.right() + rb.x) / 2));
+            }
+            let in_cols = ra.x <= x && x < ra.right() && rb.x <= x && x < rb.right();
+            if in_cols && ra.bottom() <= y && y <= rb.y && rb.y - ra.bottom() <= MAX_GRAB_GAP {
+                consider(rb.y - ra.bottom(), (a, b, false, (ra.bottom() + rb.y) / 2));
+            }
+        }
+    }
+    best.map(|(_, hit)| hit)
+}
+
+const CURSOR_NORMAL: usize = 0;
+const CURSOR_H_RESIZE: usize = 1;
+const CURSOR_V_RESIZE: usize = 2;
+
 pub struct Wm {
     pub conn: RustConnection,
     root: Window,
@@ -198,6 +245,10 @@ pub struct Wm {
     mousebinds: Vec<(u16, u8, String)>,
     pub popups: PopupManager,
     drag: Option<Drag>,
+    border_drag: Option<BorderDrag>,
+    /// Root cursors: normal, ↔, ↕ (CURSOR_*).
+    cursors: [Cursor; 3],
+    root_cursor: usize,
     docks: HashMap<Window, [u32; 4]>,
     float_stack: Vec<Window>,
     pending_scratch: Vec<String>,
@@ -268,6 +319,9 @@ impl Wm {
             mousebinds: Vec::new(),
             popups,
             drag: None,
+            border_drag: None,
+            cursors: [NONE; 3],
+            root_cursor: CURSOR_NORMAL,
             docks: HashMap::new(),
             float_stack: Vec::new(),
             pending_scratch: Vec::new(),
@@ -339,14 +393,83 @@ impl Wm {
         Ok(())
     }
 
-    fn set_cursor(&self) -> R<()> {
+    fn set_cursor(&mut self) -> R<()> {
         let font = self.conn.generate_id()?;
         self.conn.open_font(font, b"cursor")?;
-        let cursor = self.conn.generate_id()?;
-        // 68 = XC_left_ptr
-        self.conn.create_glyph_cursor(cursor, font, font, 68, 69, 0, 0, 0, 0xffff, 0xffff, 0xffff)?;
-        self.conn.change_window_attributes(self.root, &ChangeWindowAttributesAux::new().cursor(cursor))?;
+        // XC_left_ptr, XC_sb_h_double_arrow, XC_sb_v_double_arrow
+        for (i, glyph) in [68u16, 108, 116].into_iter().enumerate() {
+            let cursor = self.conn.generate_id()?;
+            self.conn.create_glyph_cursor(cursor, font, font, glyph, glyph + 1, 0, 0, 0, 0xffff, 0xffff, 0xffff)?;
+            self.cursors[i] = cursor;
+        }
+        self.conn.change_window_attributes(self.root, &ChangeWindowAttributesAux::new().cursor(self.cursors[CURSOR_NORMAL]))?;
         self.conn.close_font(font)?;
+        Ok(())
+    }
+
+    /// Outer geometry of the tiled windows shown on screen `si`.
+    fn tiled_rects(&self, si: usize) -> Vec<(Window, Rect)> {
+        let g = &self.groups[self.screens[si].group];
+        g.windows
+            .iter()
+            .filter_map(|&w| {
+                let c = self.clients.get(&w).filter(|c| c.is_tiled())?;
+                let (r, b) = c.geom.filter(|&(_, b)| b != u32::MAX)?;
+                Some((w, Rect::new(r.x, r.y, r.w + 2 * b, r.h + 2 * b)))
+            })
+            .collect()
+    }
+
+    /// The draggable border under the pointer, if it is in a gap.
+    fn border_under(&self, x: i32, y: i32) -> Option<(usize, (Window, Window, bool, i32))> {
+        let si = self.screen_at(x, y)?;
+        let g = &self.groups[self.screens[si].group];
+        if !g.layouts[g.layout].draggable_borders() {
+            return None;
+        }
+        border_at(&self.tiled_rects(si), x, y).map(|hit| (si, hit))
+    }
+
+    /// Shows ↔/↕ on the root window while the pointer is over a draggable gap.
+    fn update_root_cursor(&mut self, x: i32, y: i32, over_root: bool) -> R<()> {
+        let want = match self.border_under(x, y).filter(|_| over_root) {
+            Some((_, (_, _, true, _))) => CURSOR_H_RESIZE,
+            Some(_) => CURSOR_V_RESIZE,
+            None => CURSOR_NORMAL,
+        };
+        if want != self.root_cursor && self.cursors[want] != NONE {
+            self.root_cursor = want;
+            self.conn.change_window_attributes(self.root, &ChangeWindowAttributesAux::new().cursor(self.cursors[want]))?;
+        }
+        Ok(())
+    }
+
+    /// Starts moving a tiled border when the gap under (x, y) is pressed.
+    fn start_border_drag(&mut self, x: i32, y: i32, time: Timestamp) -> R<bool> {
+        let Some((si, (a, b, vertical, mid))) = self.border_under(x, y) else { return Ok(false) };
+        let cursor = self.cursors[if vertical { CURSOR_H_RESIZE } else { CURSOR_V_RESIZE }];
+        let mask = EventMask::BUTTON_RELEASE | EventMask::BUTTON_MOTION | EventMask::POINTER_MOTION;
+        let grab = self.conn.grab_pointer(false, self.root, mask, GrabMode::ASYNC, GrabMode::ASYNC, NONE, cursor, time)?.reply()?;
+        if grab.status != GrabStatus::SUCCESS {
+            return Ok(false);
+        }
+        self.current_screen = si;
+        self.border_drag = Some(BorderDrag { screen: si, a, b, vertical, ptr: if vertical { x } else { y }, start: mid });
+        Ok(true)
+    }
+
+    fn border_drag_motion(&mut self, x: i32, y: i32) -> R<()> {
+        let Some(d) = &self.border_drag else { return Ok(()) };
+        let pos = d.start + if d.vertical { x } else { y } - d.ptr;
+        let (si, a, b, vertical) = (d.screen, d.a, d.b, d.vertical);
+        let gi = self.screens[si].group;
+        let area = self.usable_area(si);
+        let tiled: Vec<Window> = self.groups[gi].windows.iter().copied().filter(|w| self.clients.get(w).is_some_and(|c| c.is_tiled())).collect();
+        let g = &mut self.groups[gi];
+        let li = g.layout;
+        if g.layouts[li].move_border(&tiled, area, a, b, vertical, pos) {
+            self.layout_screen(si)?;
+        }
         Ok(())
     }
 
@@ -746,9 +869,14 @@ impl Wm {
             Event::EnterNotify(e) => self.on_enter(e)?,
             Event::MotionNotify(e) => self.on_motion(e)?,
             Event::ButtonPress(e) => self.on_button_press(e)?,
-            Event::ButtonRelease(_) => {
+            Event::ButtonRelease(e) => {
                 if let Some(d) = self.drag.take() {
                     self.finish_drag(d.win)?;
+                }
+                if self.border_drag.take().is_some() {
+                    self.conn.ungrab_pointer(e.time)?;
+                    self.root_cursor = usize::MAX;
+                    self.update_root_cursor(e.root_x as i32, e.root_y as i32, e.child == NONE)?;
                 }
             }
             Event::KeyPress(e) => self.on_key(e)?,
@@ -1512,7 +1640,7 @@ impl Wm {
     }
 
     fn on_enter(&mut self, e: EnterNotifyEvent) -> R<()> {
-        if !self.cfg.general.focus_follows_mouse || e.mode != NotifyMode::NORMAL || e.detail == NotifyDetail::INFERIOR || self.drag.is_some() {
+        if !self.cfg.general.focus_follows_mouse || e.mode != NotifyMode::NORMAL || e.detail == NotifyDetail::INFERIOR || self.drag.is_some() || self.border_drag.is_some() {
             return Ok(());
         }
         // Ignore enters caused by windows moving under a still pointer.
@@ -1538,6 +1666,9 @@ impl Wm {
     }
 
     fn on_motion(&mut self, e: MotionNotifyEvent) -> R<()> {
+        if self.border_drag.is_some() {
+            return self.border_drag_motion(e.root_x as i32, e.root_y as i32);
+        }
         if let Some(d) = &self.drag {
             let (dx, dy) = (e.root_x as i32 - d.ptr.0, e.root_y as i32 - d.ptr.1);
             let s = d.start;
@@ -1554,6 +1685,7 @@ impl Wm {
             return Ok(());
         }
         if e.event == self.root {
+            self.update_root_cursor(e.root_x as i32, e.root_y as i32, e.child == NONE)?;
             if let Some(si) = self.screen_at(e.root_x as i32, e.root_y as i32) {
                 if si != self.current_screen {
                     self.current_screen = si;
@@ -1629,6 +1761,7 @@ impl Wm {
                     }
                 }
                 (Some(action), None) if !matches!(action.as_str(), "move" | "resize") => self.run_str(&action),
+                (None, None) if e.detail == 1 && e.child == NONE && self.start_border_drag(e.root_x as i32, e.root_y as i32, e.time)? => {}
                 _ => {
                     if let Some(si) = self.screen_at(e.root_x as i32, e.root_y as i32) {
                         self.current_screen = si;
@@ -2641,5 +2774,22 @@ mod resize_tests {
         let r = resized(R, (-1, -1), 1000, 1000);
         assert_eq!((r.x + r.w as i32, r.y + r.h as i32), (400, 400));
         assert_eq!((r.w, r.h), (MIN_FLOAT_W as u32, MIN_FLOAT_H as u32));
+    }
+}
+
+#[cfg(test)]
+mod border_tests {
+    use super::*;
+
+    #[test]
+    fn gap_hit_test() {
+        // Two columns with a 10 px gap, the right one split with a 10 px gap.
+        let wins = [(1, Rect::new(0, 0, 495, 600)), (2, Rect::new(505, 0, 495, 295)), (3, Rect::new(505, 305, 495, 295))];
+        assert_eq!(border_at(&wins, 500, 100), Some((1, 2, true, 500)));
+        assert_eq!(border_at(&wins, 500, 400), Some((1, 3, true, 500)));
+        assert_eq!(border_at(&wins, 700, 300), Some((2, 3, false, 300)));
+        // Inside a window or in the outer margin: nothing.
+        assert_eq!(border_at(&wins, 200, 300), None);
+        assert_eq!(border_at(&wins, 1005, 300), None);
     }
 }
