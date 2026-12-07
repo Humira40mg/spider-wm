@@ -19,6 +19,7 @@ The repository contains two crates:
 - Groups (workspaces) with automatic assignment rules, spawn-on-first-show commands, and swapping between screens like Qtile
 - Multi-monitor (RandR, with Xinerama fallback), one bar per screen
 - Floating windows: move and resize with the mouse (`mod+left click` / `mod+right click`; resizing grabs the corner or edge nearest the pointer), centering, keyboard movement, drag across screens
+- Tiled windows: drag the gap between two windows with the left button to move their border (`columns`, `monadtall`, `monadwide`, `tile`); the cursor turns into ↔/↕ over a draggable gap
 - Fullscreen, maximize, minimize, urgency (border and widget)
 - **Scratchpads** (Qtile's `DropDown`) that follow the current group
 - **Key chords** / modes (`chord resize`, then `h`/`l`…, `Escape` to leave)
