@@ -45,6 +45,9 @@ pub enum Cmd {
     ToggleFloating,
     ToggleFullscreen,
     ToggleMaximize,
+    /// Pins the focused window on every group (it floats and follows its
+    /// screen from group to group).
+    ToggleSticky,
     ToggleMinimize,
     UnminimizeAll,
     FloatMove(i32, i32),
@@ -99,6 +102,7 @@ pub const HELP: &[(&str, &str, &str)] = &[
     ("layout", "<cmd>", "send any layout command"),
     ("toggle_floating / toggle_fullscreen / toggle_maximize", "", "window state"),
     ("toggle_minimize / unminimize_all", "", "hide and restore windows"),
+    ("toggle_sticky", "", "pin the window on every group (floating)"),
     ("float_move", "<dx> <dy>", "move a floating window"),
     ("float_resize", "<dw> <dh>", "resize a floating window"),
     ("float_center / bring_to_front", "", "floating helpers"),
@@ -170,6 +174,7 @@ impl Cmd {
             "toggle_floating" => Cmd::ToggleFloating,
             "toggle_fullscreen" => Cmd::ToggleFullscreen,
             "toggle_maximize" => Cmd::ToggleMaximize,
+            "toggle_sticky" | "sticky" | "pin" => Cmd::ToggleSticky,
             "toggle_minimize" | "minimize" => Cmd::ToggleMinimize,
             "unminimize_all" => Cmd::UnminimizeAll,
             "float_move" => {

@@ -79,9 +79,16 @@ pub fn parse_binding(s: &str, modkey: u16) -> Result<(u16, u32), String> {
     for m in mods {
         mask |= if m.eq_ignore_ascii_case("mod") { modkey } else { modmask(m).ok_or(format!("unknown modifier `{m}`"))? };
     }
-    let ks = keysym(key).ok_or(format!("unknown key `{key}`"))?;
+    let ks = match key.strip_prefix("code:").or_else(|| key.strip_prefix("keycode:")) {
+        Some(c) => KEYCODE_FLAG | c.parse::<u8>().map_err(|_| format!("bad keycode `{c}`"))? as u32,
+        None => keysym(key).ok_or(format!("unknown key `{key}`"))?,
+    };
     Ok((mask, ks))
 }
+
+/// Marks a physical key (`code:49`) in the keysym slot of a binding: the
+/// key at that position, whatever the layout (49 = left of `1`).
+pub const KEYCODE_FLAG: u32 = 0x8000_0000;
 
 /// Parses `"mod+1"` into (modifier mask, button).
 pub fn parse_button(s: &str, modkey: u16) -> Result<(u16, u8), String> {
@@ -156,6 +163,8 @@ mod tests {
         assert_eq!(keysym("XF86AudioPlay"), Some(0x1008ff14));
         assert_eq!(keysym("return"), Some(0xff0d));
         assert!(parse_binding("hyper+a", MOD4).is_err());
+        assert_eq!(parse_binding("mod+shift+code:49", MOD4), Ok((MOD4 | SHIFT, KEYCODE_FLAG | 49)));
+        assert!(parse_binding("mod+code:999", MOD4).is_err());
         assert_eq!(parse_button("mod+1", MOD4), Ok((MOD4, 1)));
         assert_eq!(parse_button("mod+shift+right", MOD1), Ok((MOD1 | SHIFT, 3)));
     }

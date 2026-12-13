@@ -214,6 +214,11 @@ command = "toggle_fullscreen"
 keys = "mod+t"
 command = "toggle_floating"
 [[keys]]
+# Pin the window on every group. `code:49` is the key left of 1 whatever
+# the layout (` on QWERTY, ² on AZERTY, ^ on QWERTZ).
+keys = "mod+shift+code:49"
+command = "toggle_sticky"
+[[keys]]
 keys = "mod+m"
 command = "toggle_maximize"
 [[keys]]

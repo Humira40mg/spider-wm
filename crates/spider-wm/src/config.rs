@@ -271,6 +271,8 @@ pub struct RuleCfg {
     pub size: Option<[u32; 2]>,
     /// Same as `general.keep_rendered`, matched by this rule.
     pub keep_rendered: Option<bool>,
+    /// Pinned on every group (floating), like `toggle_sticky`.
+    pub sticky: Option<bool>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
