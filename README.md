@@ -20,10 +20,11 @@ The repository contains two crates:
 - Multi-monitor (RandR, with Xinerama fallback), one bar per screen
 - Floating windows: move and resize with the mouse (`mod+left click` / `mod+right click`; resizing grabs the corner or edge nearest the pointer), centering, keyboard movement, drag across screens
 - Tiled windows: drag the gap between two windows with the left button to move their border (`columns`, `monadtall`, `monadwide`, `tile`); the cursor turns into ↔/↕ over a draggable gap
+- **Sticky windows**: `toggle_sticky` (`mod+shift+` the key left of `1`) pins a window on every group; it floats and follows its screen from group to group (EWMH `_NET_WM_STATE_STICKY`, rule option `sticky = true`)
 - Fullscreen, maximize, minimize, urgency (border and widget)
 - **Scratchpads** (Qtile's `DropDown`) that follow the current group
 - **Key chords** / modes (`chord resize`, then `h`/`l`…, `Escape` to leave)
-- Every X11 key name (`eacute`, `ampersand`, `XF86AudioMute`…) or the character itself (`mod+é`). The `mod+1`…`mod+9` bindings also work on **AZERTY** keyboards (where the "1" key produces "&")
+- Every X11 key name (`eacute`, `ampersand`, `XF86AudioMute`…) or the character itself (`mod+é`). The `mod+1`…`mod+9` bindings also work on **AZERTY** keyboards (where the "1" key produces "&"). `code:49` binds a physical key whatever the layout (49 = left of `1`)
 - **System tray** (XEMBED): a `systray` widget in the bar, or a popup with the `toggle_systray` command
 - `rules`: floating, group, size and centering by window class, title or type
 - `keep_rendered`: windows that must keep drawing while their group is hidden (Wine apps, games, 3D viewports captured by tools) stay mapped off-screen at their size instead of being unmapped/Iconic

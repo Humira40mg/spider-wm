@@ -53,6 +53,8 @@ pub struct Client {
     pub maximized: bool,
     pub minimized: bool,
     pub urgent: bool,
+    /// Pinned on every group: follows its screen when the group changes.
+    pub sticky: bool,
     /// Geometry used when floating (X geometry: border outside).
     pub float_geom: Rect,
     geom: Option<(Rect, u32)>,
@@ -366,7 +368,7 @@ impl Wm {
         let supported = [
             a._NET_SUPPORTED, a._NET_SUPPORTING_WM_CHECK, a._NET_WM_NAME, a._NET_CLIENT_LIST, a._NET_ACTIVE_WINDOW,
             a._NET_CURRENT_DESKTOP, a._NET_NUMBER_OF_DESKTOPS, a._NET_DESKTOP_NAMES, a._NET_WM_DESKTOP,
-            a._NET_CLOSE_WINDOW, a._NET_WM_STATE, a._NET_WM_STATE_FULLSCREEN, a._NET_WM_STATE_DEMANDS_ATTENTION,
+            a._NET_CLOSE_WINDOW, a._NET_WM_STATE, a._NET_WM_STATE_FULLSCREEN, a._NET_WM_STATE_DEMANDS_ATTENTION, a._NET_WM_STATE_STICKY,
             a._NET_WM_STATE_HIDDEN, a._NET_WM_WINDOW_TYPE, a._NET_WM_STRUT, a._NET_WM_STRUT_PARTIAL,
         ];
         let c = &self.conn;
@@ -598,7 +600,8 @@ impl Wm {
                 continue;
             };
             self.keybinds.insert((mods, sym), cmd);
-            for code in self.keymap.keycodes(sym) {
+            let codes = if sym & keys::KEYCODE_FLAG != 0 { vec![(sym & 0xff) as u8] } else { self.keymap.keycodes(sym) };
+            for code in codes {
                 for extra in keys::IGNORED {
                     self.conn.grab_key(true, self.root, keys::to_modmask(mods | extra), code, GrabMode::ASYNC, GrabMode::ASYNC)?;
                 }
@@ -950,6 +953,7 @@ impl Wm {
         let transient = xutil::transient_for(&self.conn, w);
         let state = xutil::prop_u32s(&self.conn, w, a._NET_WM_STATE);
         let fullscreen = self.cfg.general.auto_fullscreen && state.contains(&a._NET_WM_STATE_FULLSCREEN);
+        let mut sticky = state.contains(&a._NET_WM_STATE_STICKY);
         let mut floating = matches!(wtype, "dialog" | "utility" | "splash" | "toolbar" | "menu" | "notification")
             || transient.is_some()
             || xutil::fixed_size(&self.conn, w);
@@ -998,7 +1002,12 @@ impl Wm {
             if r.center == Some(true) {
                 center = true;
             }
+            if let Some(s) = r.sticky {
+                sticky = s;
+            }
         }
+        // Pinned windows float.
+        floating |= sticky;
         // Scratchpad?
         let scratch = self
             .pending_scratch
@@ -1035,6 +1044,7 @@ impl Wm {
             maximized: false,
             minimized: false,
             urgent,
+            sticky,
             float_geom,
             geom: None,
             mapped: false,
@@ -1129,8 +1139,65 @@ impl Wm {
     }
 
     fn set_desktop_prop(&self, w: Window, gi: usize) -> R<()> {
-        self.conn.change_property32(PropMode::REPLACE, w, self.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, &[gi as u32])?;
+        // 0xFFFFFFFF = on all desktops (EWMH).
+        let d = if self.clients.get(&w).is_some_and(|c| c.sticky) { u32::MAX } else { gi as u32 };
+        self.conn.change_property32(PropMode::REPLACE, w, self.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, &[d])?;
         Ok(())
+    }
+
+    /// Writes `_NET_WM_STATE` from the client's state.
+    fn write_net_state(&self, w: Window) -> R<()> {
+        let Some(c) = self.clients.get(&w) else { return Ok(()) };
+        let a = &self.atoms;
+        let v: Vec<u32> = [(c.fullscreen, a._NET_WM_STATE_FULLSCREEN), (c.sticky, a._NET_WM_STATE_STICKY)]
+            .into_iter()
+            .filter_map(|(on, atom)| on.then_some(atom))
+            .collect();
+        self.conn.change_property32(PropMode::REPLACE, w, a._NET_WM_STATE, AtomEnum::ATOM, &v)?;
+        Ok(())
+    }
+
+    /// Pins (or unpins) a window on every group. A pinned window floats.
+    fn set_sticky(&mut self, w: Window, on: bool) -> R<()> {
+        let Some(c) = self.clients.get_mut(&w) else { return Ok(()) };
+        if c.group == SCRATCH {
+            return Ok(());
+        }
+        c.sticky = on;
+        if on {
+            if !c.floating {
+                c.floating = true;
+                if let Some((r, _)) = c.geom.filter(|&(_, b)| b != u32::MAX) {
+                    c.float_geom = r;
+                }
+            }
+            c.maximized = false;
+            self.float_stack.retain(|&x| x != w);
+            self.float_stack.push(w);
+        }
+        let gi = c.group;
+        self.write_net_state(w)?;
+        self.set_desktop_prop(w, gi)
+    }
+
+    /// Pinned windows whose group got hidden move to the group now shown on
+    /// their screen (the one under their centre).
+    fn follow_sticky(&mut self) {
+        let moves: Vec<(Window, usize, usize)> = self
+            .clients
+            .values()
+            .filter(|c| c.sticky && c.group != SCRATCH && self.groups[c.group].screen.is_none())
+            .map(|c| {
+                let (cx, cy) = c.float_geom.center();
+                let si = self.screen_at(cx, cy).unwrap_or(self.current_screen);
+                (c.win, c.group, self.screens[si].group)
+            })
+            .collect();
+        for (w, old, new) in moves {
+            self.remove_from_group(w, old);
+            self.add_to_group(w, new);
+            self.groups[new].focus.get_or_insert(w);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1139,6 +1206,7 @@ impl Wm {
 
     /// Applies layout, visibility, stacking and focus for every screen.
     pub fn refresh(&mut self) -> R<()> {
+        self.follow_sticky();
         // Hide windows of invisible groups and hidden scratchpads.
         let hidden: Vec<Window> = self
             .clients
@@ -1789,7 +1857,7 @@ impl Wm {
         // Try the unshifted keysym first, then the shifted one: on AZERTY the
         // "1" key produces "&", and `mod+1` still works.
         let shifted = self.keymap.level(e.detail, 1);
-        let candidates = [sym, shifted];
+        let candidates = [sym, shifted, keys::KEYCODE_FLAG | e.detail as u32];
         let find = |binds: &HashMap<(u16, u32), Cmd>| {
             candidates.iter().filter(|&&s| s != 0).find_map(|s| binds.get(&(mods, *s)).cloned())
         };
@@ -1844,6 +1912,7 @@ impl Wm {
         if e.type_ == a._NET_ACTIVE_WINDOW && self.clients.contains_key(&e.window) {
             self.on_activation_request(e.window, d[0])?;
         } else if e.type_ == a._NET_WM_STATE && self.clients.contains_key(&e.window) {
+            let (fs_atom, sticky_atom, attention_atom) = (a._NET_WM_STATE_FULLSCREEN, a._NET_WM_STATE_STICKY, a._NET_WM_STATE_DEMANDS_ATTENTION);
             for prop in [d[1], d[2]] {
                 let c = self.clients.get_mut(&e.window).unwrap();
                 let set = |cur: bool| match d[0] {
@@ -1851,12 +1920,13 @@ impl Wm {
                     1 => true,
                     _ => !cur,
                 };
-                if prop == a._NET_WM_STATE_FULLSCREEN && self.cfg.general.auto_fullscreen {
+                if prop == fs_atom && self.cfg.general.auto_fullscreen {
                     c.fullscreen = set(c.fullscreen);
-                    let fs = c.fullscreen;
-                    let v: Vec<u32> = if fs { vec![a._NET_WM_STATE_FULLSCREEN] } else { vec![] };
-                    self.conn.change_property32(PropMode::REPLACE, e.window, a._NET_WM_STATE, AtomEnum::ATOM, &v)?;
-                } else if prop == a._NET_WM_STATE_DEMANDS_ATTENTION {
+                    self.write_net_state(e.window)?;
+                } else if prop == sticky_atom {
+                    let on = set(c.sticky);
+                    self.set_sticky(e.window, on)?;
+                } else if prop == attention_atom {
                     c.urgent = set(c.urgent) && self.x_focus != Some(e.window);
                 }
             }
@@ -2273,6 +2343,10 @@ impl Wm {
             }
             Cmd::ToggleFloating => {
                 if let Some(w) = focused {
+                    if self.clients[&w].sticky {
+                        // Tiled windows can't be pinned.
+                        self.set_sticky(w, false)?;
+                    }
                     let c = self.clients.get_mut(&w).unwrap();
                     c.floating = !c.floating;
                     c.maximized = false;
@@ -2290,8 +2364,14 @@ impl Wm {
                 if let Some(w) = focused {
                     let c = self.clients.get_mut(&w).unwrap();
                     c.fullscreen = !c.fullscreen;
-                    let v: Vec<u32> = if c.fullscreen { vec![self.atoms._NET_WM_STATE_FULLSCREEN] } else { vec![] };
-                    self.conn.change_property32(PropMode::REPLACE, w, self.atoms._NET_WM_STATE, AtomEnum::ATOM, &v)?;
+                    self.write_net_state(w)?;
+                    self.refresh()?;
+                }
+            }
+            Cmd::ToggleSticky => {
+                if let Some(w) = focused {
+                    let on = !self.clients[&w].sticky;
+                    self.set_sticky(w, on)?;
                     self.refresh()?;
                 }
             }
@@ -2370,6 +2450,8 @@ impl Wm {
                 if let (Some(w), Some(gi)) = (focused, self.group_index(name)) {
                     let old = self.clients[&w].group;
                     if old != gi {
+                        // Sent somewhere on purpose: no longer pinned.
+                        self.set_sticky(w, false)?;
                         self.remove_from_group(w, old);
                         self.add_to_group(w, gi);
                         self.groups[gi].focus = Some(w);
@@ -2652,7 +2734,7 @@ impl Wm {
                         serde_json::json!({
                             "id": c.win, "title": c.title, "class": c.class, "instance": c.instance,
                             "type": c.wtype, "floating": c.floating, "fullscreen": c.fullscreen,
-                            "minimized": c.minimized, "urgent": c.urgent,
+                            "minimized": c.minimized, "urgent": c.urgent, "sticky": c.sticky,
                             "group": self.groups.get(c.group).map(|g| g.name.clone()),
                             "scratchpad": c.scratch,
                             "visible": c.group != SCRATCH && self.groups[c.group].screen.is_some() && !c.minimized,
